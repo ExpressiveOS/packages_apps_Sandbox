@@ -50,10 +50,14 @@ internal class AuthLifecycleStateMachine {
         return true
     }
 
+    /**
+     * Handles a non-terminal unrecognized biometric attempt (e.g. mismatched finger).
+     * Android keeps the system BiometricPrompt onscreen for retries, so [AuthState.PROMPT_SHOWING]
+     * must remain active until [onBiometricSucceeded], [onBiometricNegativeButton], or
+     * [onBiometricError].
+     */
     fun onBiometricFailed() {
-        if (state == AuthState.PROMPT_SHOWING) {
-            state = AuthState.IDLE
-        }
+        // Intentionally preserve PROMPT_SHOWING while the biometric sheet stays onscreen.
     }
 
     /**
@@ -80,5 +84,9 @@ internal class AuthLifecycleStateMachine {
         if (state == AuthState.FINISHED) return false
         state = AuthState.FINISHED
         return true
+    }
+
+    fun resetForNewIntent() {
+        state = AuthState.IDLE
     }
 }

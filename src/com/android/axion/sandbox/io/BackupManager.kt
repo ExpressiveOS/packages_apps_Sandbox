@@ -17,7 +17,10 @@ package com.android.axion.sandbox.io
 
 import android.app.AxSandboxManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.UserHandle
+import android.os.UserManager
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -25,7 +28,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
-import kotlin.IntArray
+
+data class BackupImportResult(
+    val succeeded: Int,
+    val failed: Int,
+    val skipped: Int,
+) {
+    val isSuccess: Boolean
+        get() = failed == 0 || succeeded > 0
+}
 
 class BackupManager(private val context: Context) {
     private val TAG = "BackupManager"
@@ -46,6 +57,42 @@ class BackupManager(private val context: Context) {
         )
     }
 
+    private fun resolveActiveUserIds(): List<Int> {
+        val myUserId = UserHandle.myUserId()
+        return try {
+            val userManager = context.getSystemService(UserManager::class.java)
+            val profiles = userManager?.userProfiles?.map { it.identifier }?.distinct().orEmpty()
+            if (profiles.isNotEmpty()) profiles else listOf(myUserId)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to enumerate user profiles; falling back to user $myUserId", e)
+            listOf(myUserId)
+        }
+    }
+
+    private fun isPackageInstalledForUser(pm: PackageManager, packageName: String, userId: Int): Boolean {
+        return try {
+            pm.getPackageInfoAsUser(packageName, 0, userId)
+            true
+        } catch (e: PackageManager.NameNotFoundException) {
+            false
+        } catch (e: SecurityException) {
+            if (userId == UserHandle.myUserId()) {
+                try {
+                    pm.getPackageInfo(packageName, 0)
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            } else {
+                Log.w(TAG, "No permission to inspect $packageName for user $userId", e)
+                false
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed checking package $packageName for user $userId", e)
+            false
+        }
+    }
+
     suspend fun exportConfig(uri: Uri): Boolean = withContext(Dispatchers.IO) {
         if (sandboxManager == null) return@withContext false
 
@@ -55,7 +102,7 @@ class BackupManager(private val context: Context) {
             root.put("timestamp", System.currentTimeMillis())
 
             val appsArray = JSONArray()
-            val userIds = listOf(0, 999)
+            val userIds = resolveActiveUserIds()
             for (userId in userIds) {
                 val lockablePackages = sandboxManager.getLockablePackages(userId) ?: emptyList()
                 val hiddenPackages = sandboxManager.getHiddenPackages(userId) ?: emptyList()
@@ -66,9 +113,24 @@ class BackupManager(private val context: Context) {
                     appObj.put("packageName", packageName)
                     appObj.put("userId", userId)
 
-                    val isLocked = try { sandboxManager.getAppLockState(packageName, userId).hasAppLock() } catch (e: Exception) { false }
-                    val isHidden = try { sandboxManager.isPackageHidden(packageName, userId) } catch (e: Exception) { false }
-                    val isSandboxed = try { sandboxManager.isPackageSandboxed(packageName, userId) } catch (e: Exception) { false }
+                    val isLocked = try {
+                        sandboxManager.getAppLockState(packageName, userId).hasAppLock()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed reading lock state for $packageName (u$userId)", e)
+                        false
+                    }
+                    val isHidden = try {
+                        sandboxManager.isPackageHidden(packageName, userId)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed reading hidden state for $packageName (u$userId)", e)
+                        false
+                    }
+                    val isSandboxed = try {
+                        sandboxManager.isPackageSandboxed(packageName, userId)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed reading sandbox state for $packageName (u$userId)", e)
+                        false
+                    }
 
                     appObj.put("isLocked", isLocked)
                     appObj.put("isHidden", isHidden)
@@ -112,8 +174,13 @@ class BackupManager(private val context: Context) {
         }
     }
 
-    suspend fun importConfig(uri: Uri): Boolean = withContext(Dispatchers.IO) {
-        if (sandboxManager == null) return@withContext false
+    suspend fun importConfig(uri: Uri): Boolean {
+        val result = importConfigDetailed(uri) ?: return false
+        return result.isSuccess
+    }
+
+    suspend fun importConfigDetailed(uri: Uri): BackupImportResult? = withContext(Dispatchers.IO) {
+        if (sandboxManager == null) return@withContext null
 
         try {
             val content = StringBuilder()
@@ -124,31 +191,32 @@ class BackupManager(private val context: Context) {
                         content.append(line)
                     }
                 }
-            } ?: return@withContext false
+            } ?: return@withContext null
 
             val root = JSONObject(content.toString())
-            val appsArray = root.optJSONArray("apps") ?: return@withContext false
+            val appsArray = root.optJSONArray("apps") ?: return@withContext null
 
             val pm = context.packageManager
+            val validUsers = resolveActiveUserIds().toSet()
+            var succeeded = 0
+            var failed = 0
+            var skipped = 0
 
             for (i in 0 until appsArray.length()) {
                 try {
                     val appObj = appsArray.getJSONObject(i)
                     val packageName = appObj.getString("packageName")
-                    
-                    // Skip if the package is not installed on this device
-                    try {
-                        pm.getPackageInfo(packageName, 0)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Skipping config for uninstalled package: $packageName")
+                    val userId = appObj.optInt("userId", UserHandle.myUserId())
+
+                    if (!validUsers.contains(userId) || !isPackageInstalledForUser(pm, packageName, userId)) {
+                        Log.w(TAG, "Skipping config for uninstalled/unavailable package: $packageName (u$userId)")
+                        skipped++
                         continue
                     }
-                    
+
                     val isLocked = appObj.optBoolean("isLocked", false)
                     val isHidden = appObj.optBoolean("isHidden", false)
                     val isSandboxed = appObj.optBoolean("isSandboxed", false)
-
-                    val userId = appObj.optInt("userId", 0)
 
                     if (isLocked) {
                         sandboxManager.addLockedApp(packageName, userId)
@@ -160,7 +228,7 @@ class BackupManager(private val context: Context) {
 
                     if (isSandboxed) {
                         sandboxManager.addSandboxedPackage(packageName, userId)
-                        
+
                         val gidsArray = appObj.optJSONArray("restrictedGids")
                         if (gidsArray != null) {
                             val gids = IntArray(gidsArray.length())
@@ -183,16 +251,20 @@ class BackupManager(private val context: Context) {
                     } else {
                         sandboxManager.removeSandboxedPackage(packageName, userId)
                     }
+                    succeeded++
                 } catch (e: Throwable) {
                     Log.e(TAG, "Error importing config for an app entry", e)
-                    // Continue with the next app
+                    failed++
                 }
             }
 
-            true
+            if (appsArray.length() > 0 && succeeded == 0 && skipped == appsArray.length()) {
+                Log.w(TAG, "No matching installed packages found during import ($skipped skipped)")
+            }
+            BackupImportResult(succeeded = succeeded, failed = failed, skipped = skipped)
         } catch (e: Exception) {
             Log.e(TAG, "Error importing config", e)
-            false
+            null
         }
     }
 }

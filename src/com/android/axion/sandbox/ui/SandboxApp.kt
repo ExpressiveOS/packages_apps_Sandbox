@@ -17,6 +17,7 @@
     ExperimentalMaterial3Api::class,
     ExperimentalFoundationApi::class,
     ExperimentalMaterial3ExpressiveApi::class,
+    ExperimentalLayoutApi::class,
 )
 
 package com.android.axion.sandbox.ui
@@ -54,11 +55,17 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.defaultMinSize
@@ -285,9 +292,6 @@ fun SandboxApp(
         context.getSystemService(Context.AX_SANDBOX_SERVICE) as? AxSandboxManager
     }
 
-    val density = LocalDensity.current
-    val iconTargetPx = remember(density) { with(density) { 52.dp.roundToPx() } }
-
     val apps by produceState<List<AppInfo>>(
         initialValue = emptyList(),
         appsState.value,
@@ -303,8 +307,6 @@ fun SandboxApp(
                 .distinct()
                 .associateWith { userId -> sandboxManager.getUserPackages(userId) }
 
-            val iconDrawableFactory = IconDrawableFactory.newInstance(context)
-
             suspend fun processEntries(entries: List<AppEntry>): List<AppInfo> = coroutineScope {
                 if (entries.isEmpty()) return@coroutineScope emptyList()
                 val parallelism = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
@@ -313,18 +315,12 @@ fun SandboxApp(
                     async(Dispatchers.Default) {
                         chunk.map { entry ->
                             val userPkgs = userPackagesMap[entry.userId] ?: UserSandboxPackages()
-                            val painter = AppIconCache.loadIconPainter(
-                                packageName = entry.packageName,
-                                userId = entry.userId,
-                                icon = entry.icon,
-                                iconDrawableFactory = iconDrawableFactory,
-                                targetPx = iconTargetPx,
-                            )
                             AppInfo(
                                 packageName = entry.packageName,
                                 label = entry.label,
                                 icon = entry.icon,
-                                iconPainter = painter,
+                                iconPainter = AppIconCache.getCached(entry.packageName, entry.userId)
+                                    ?: EmptyPainter,
                                 uid = 0,
                                 isLocked = userPkgs.locked.contains(entry.packageName),
                                 isHidden = userPkgs.hidden.contains(entry.packageName),
@@ -415,7 +411,11 @@ fun SandboxApp(
 
     var notificationCount by remember { mutableStateOf(0) }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(isPrivateUnlocked) {
+        if (!isPrivateUnlocked) {
+            notificationCount = 0
+            return@DisposableEffect onDispose {}
+        }
         val mgr = context.getSystemService(Context.AX_SANDBOX_SERVICE) as? AxSandboxManager
 
         val listener = object : IHiddenNotificationListener.Stub() {
@@ -545,6 +545,7 @@ fun SandboxApp(
                             )
                         }
 
+                        val visibleNotificationCount = if (isPrivateUnlocked) notificationCount else 0
                         Box {
                             FilledIconButton(
                                 onClick = {
@@ -559,7 +560,7 @@ fun SandboxApp(
                                 },
                                 shape = CircleShape,
                                 colors = IconButtonDefaults.filledIconButtonColors(
-                                    containerColor = if (notificationCount > 0) {
+                                    containerColor = if (visibleNotificationCount > 0) {
                                         MaterialTheme.colorScheme.primaryContainer
                                     } else {
                                         MaterialTheme.colorScheme.surfaceContainerHigh
@@ -567,7 +568,7 @@ fun SandboxApp(
                                 ),
                             ) {
                                 Icon(
-                                    imageVector = if (notificationCount > 0) {
+                                    imageVector = if (visibleNotificationCount > 0) {
                                         Icons.Filled.Notifications
                                     } else {
                                         Icons.Outlined.Notifications
@@ -576,21 +577,22 @@ fun SandboxApp(
                                 )
                             }
 
-                            if (notificationCount > 0) {
+                            if (visibleNotificationCount > 0) {
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
                                         .offset(x = 2.dp, y = (-2).dp)
-                                        .size(18.dp)
+                                        .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
                                         .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.error),
+                                        .background(MaterialTheme.colorScheme.error)
+                                        .padding(horizontal = 4.dp, vertical = 1.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        text = if (notificationCount > 9) {
+                                        text = if (visibleNotificationCount > 9) {
                                             "9+"
                                         } else {
-                                            notificationCount.toString()
+                                            visibleNotificationCount.toString()
                                         },
                                         style = MaterialTheme.typography.labelSmallEmphasized.withTabularNums(),
                                         color = MaterialTheme.colorScheme.onError,
@@ -621,6 +623,7 @@ fun SandboxApp(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
                     .padding(top = paddingValues.calculateTopPadding()),
             ) {
                 Column(
@@ -711,7 +714,7 @@ fun SandboxApp(
                                     }
                                 }
                             },
-                            notificationCount = notificationCount,
+                            notificationCount = if (isPrivateUnlocked) notificationCount else 0,
                             onVaultImportClick = activeVaultToolbar?.onImportClick,
                         )
                     }
@@ -754,6 +757,7 @@ private fun VaultSelectionFloatingToolbar(
             containerColor = MaterialTheme.colorScheme.secondaryContainer,
             contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
             leadingIcon = {
                 Icon(
                     imageVector = Icons.Default.Restore,
@@ -774,6 +778,7 @@ private fun VaultSelectionFloatingToolbar(
             containerColor = MaterialTheme.colorScheme.errorContainer,
             contentColor = MaterialTheme.colorScheme.onErrorContainer,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
             leadingIcon = {
                 Icon(
                     imageVector = Icons.Default.Delete,
@@ -876,7 +881,7 @@ private fun SandboxNavPillItem(
             haptics.performStepTick()
             onClick()
         },
-        modifier = Modifier.height(48.dp),
+        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = if (selected) 16.dp else 14.dp),
@@ -894,7 +899,7 @@ private fun SandboxNavPillItem(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .offset(x = 6.dp, y = (-4).dp)
-                            .size(if (badgeCount > 9) 16.dp else 14.dp)
+                            .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
                             .clip(CircleShape)
                             .background(
                                 if (selected) {
@@ -902,13 +907,13 @@ private fun SandboxNavPillItem(
                                 } else {
                                     MaterialTheme.colorScheme.error
                                 },
-                            ),
+                            )
+                            .padding(horizontal = 4.dp, vertical = 1.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = if (badgeCount > 9) "9+" else badgeCount.toString(),
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp)
-                                .withTabularNums(),
+                            style = MaterialTheme.typography.labelSmall.withTabularNums(),
                             color = if (selected) {
                                 MaterialTheme.colorScheme.primary
                             } else {
@@ -938,21 +943,35 @@ private fun SandboxOptionsDropdown(
     val scope = rememberCoroutineScope()
     val expanded = remember(app.packageName, app.userId) { app.isSandboxed }
 
-    var restrictInternet by remember(app.packageName, app.userId) {
-        val gids = sandboxManager?.getRestrictedGids(app.packageName, app.userId)
-        mutableStateOf(gids != null && gids.contains(AxSandboxManager.GID_INET))
-    }
+    var restrictInternet by remember(app.packageName, app.userId) { mutableStateOf(false) }
+    var restrictStorage by remember(app.packageName, app.userId) { mutableStateOf(false) }
+    var dataIsolation by remember(app.packageName, app.userId) { mutableStateOf(false) }
 
-    var restrictStorage by remember(app.packageName, app.userId) {
-        val gids = sandboxManager?.getRestrictedGids(app.packageName, app.userId)
-        val storageGids = AxSandboxManager.STORAGE_GIDS
-        mutableStateOf(gids != null && storageGids.any { gids.contains(it) })
-    }
-
-    var dataIsolation by remember(app.packageName, app.userId) {
-        mutableStateOf(
-            sandboxManager?.isSandboxDataIsolationEnabled(app.packageName, app.userId) == true,
-        )
+    LaunchedEffect(app.packageName, app.userId, sandboxManager) {
+        if (sandboxManager == null) return@LaunchedEffect
+        val loaded = withContext(Dispatchers.IO) {
+            val gids = try {
+                sandboxManager.getRestrictedGids(app.packageName, app.userId)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed reading restricted GIDs for ${app.packageName}", e)
+                null
+            }
+            val storageGids = AxSandboxManager.STORAGE_GIDS
+            val isolation = try {
+                sandboxManager.isSandboxDataIsolationEnabled(app.packageName, app.userId)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed reading data isolation for ${app.packageName}", e)
+                false
+            }
+            Triple(
+                gids != null && gids.contains(AxSandboxManager.GID_INET),
+                gids != null && storageGids.any { gids.contains(it) },
+                isolation,
+            )
+        }
+        restrictInternet = loaded.first
+        restrictStorage = loaded.second
+        dataIsolation = loaded.third
     }
 
     PreferenceGroup(
@@ -1094,24 +1113,42 @@ private fun SpoofSettingsDropdown(
     val scope = rememberCoroutineScope()
 
     val enabledSettings = remember(app.packageName, app.userId) {
-        mutableStateMapOf<String, Boolean>().apply {
-            SPOOF_SETTINGS.forEach { entry ->
-                put(
-                    entry.key,
-                    sandboxManager.isSpoofSettingEnabled(
-                        app.packageName,
+        mutableStateMapOf<String, Boolean>()
+    }
+
+    LaunchedEffect(app.packageName, app.userId, sandboxManager) {
+        val loaded = withContext(Dispatchers.IO) {
+            buildMap<String, Boolean> {
+                SPOOF_SETTINGS.forEach { entry ->
+                    put(
                         entry.key,
-                        app.userId,
-                    ),
+                        try {
+                            sandboxManager.isSpoofSettingEnabled(
+                                app.packageName,
+                                entry.key,
+                                app.userId,
+                            )
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed reading spoof ${entry.key} for ${app.packageName}", e)
+                            false
+                        },
+                    )
+                }
+                put(
+                    "accessibility_spoof",
+                    SPOOF_ACCESSIBILITY_KEYS.all { key ->
+                        try {
+                            sandboxManager.isSpoofSettingEnabled(app.packageName, key, app.userId)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed reading spoof $key for ${app.packageName}", e)
+                            false
+                        }
+                    },
                 )
             }
-            put(
-                "accessibility_spoof",
-                SPOOF_ACCESSIBILITY_KEYS.all { key ->
-                    sandboxManager.isSpoofSettingEnabled(app.packageName, key, app.userId)
-                },
-            )
         }
+        enabledSettings.clear()
+        enabledSettings.putAll(loaded)
     }
 
     PreferenceGroup(
@@ -1235,7 +1272,9 @@ fun AppDetailScreen(
     ) { paddingValues ->
         val layoutDirection = LocalLayoutDirection.current
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
             contentPadding = PaddingValues(
                 start = paddingValues.calculateStartPadding(layoutDirection) + 16.dp,
                 end = paddingValues.calculateEndPadding(layoutDirection) + 16.dp,
@@ -1250,11 +1289,11 @@ fun AppDetailScreen(
                     active = app.isLocked || app.isHidden || app.isSandboxed,
                     inactivePreset = ExpressiveShapePreset.SQUIRCLE,
                     activePreset = ExpressiveShapePreset.COOKIE_7,
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier.size(96.dp),
                 ) {
                     Image(
-                        painter = app.iconPainter,
+                        painter = rememberAppIconPainter(app),
                         contentDescription = app.label,
                         modifier = Modifier.size(68.dp),
                     )
@@ -1708,7 +1747,7 @@ private fun EmptyFilteredState(title: String) {
             .fillMaxWidth()
             .padding(vertical = 8.dp),
         shape = RoundedCornerShape(PreferenceTokens.CornerRadiusOuter),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
     ) {
         Text(
             text = title,
@@ -1737,7 +1776,7 @@ private fun SegmentedAppCard(
                 haptics.performStepTick()
                 onClick()
             },
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
         shape = shape,
     ) {
         Row(
@@ -1747,7 +1786,7 @@ private fun SegmentedAppCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Image(
-                painter = app.iconPainter,
+                painter = rememberAppIconPainter(app),
                 contentDescription = app.label,
                 modifier = Modifier.size(44.dp),
             )
@@ -1773,7 +1812,10 @@ private fun SegmentedAppCard(
 
                 if (app.isLocked || app.isHidden || app.isSandboxed || app.isLauncherHidden) {
                     Spacer(modifier = Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
                         if (app.isLocked) {
                             ProtectionPillBadge(
                                 icon = Icons.Filled.Lock,
@@ -1940,7 +1982,7 @@ private fun CollapsibleSectionHeader(
             .fillMaxWidth()
             .defaultMinSize(minHeight = 48.dp)
             .clip(headerShape)
-            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .clickable(
                 role = Role.Button,
                 onClickLabel = toggleLabel,
@@ -2030,7 +2072,7 @@ private fun AppQuickActionsSheet(
                         onClick = { onOpenDetail(app) },
                         customIcon = {
                             Image(
-                                painter = app.iconPainter,
+                                painter = rememberAppIconPainter(app),
                                 contentDescription = app.label,
                                 modifier = Modifier.size(40.dp),
                             )
@@ -2050,6 +2092,7 @@ private fun AppQuickActionsSheet(
                                 pressedPreset = ExpressiveShapePreset.SQUIRCLE,
                                 selectedPreset = ExpressiveShapePreset.PILL,
                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
                             ) {
                                 Text(text = stringResource(R.string.action_open))
                             }
@@ -2184,6 +2227,7 @@ fun NotificationsTab(
                     restingPreset = ExpressiveShapePreset.PILL,
                     pressedPreset = ExpressiveShapePreset.SQUIRCLE,
                     selectedPreset = ExpressiveShapePreset.PILL,
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Filled.LockOpen,
@@ -2291,7 +2335,7 @@ fun NotificationsTab(
                     active = false,
                     inactivePreset = ExpressiveShapePreset.COOKIE_7,
                     activePreset = ExpressiveShapePreset.SOFT_BURST,
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                     contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(88.dp),
                 ) {
@@ -2350,7 +2394,16 @@ fun NotificationsTab(
                         }
                     },
                     onDismiss = {
-                        notifications = notifications.filter { it.key != notification.key }
+                        val dismissKey = notification.key
+                        notifications = notifications.filter { it.key != dismissKey }
+                        scope.launch(Dispatchers.IO) {
+                            try {
+                                val mgr = context.getSystemService(Context.AX_SANDBOX_SERVICE) as? AxSandboxManager
+                                mgr?.onHiddenNotificationRemoved(dismissKey)
+                            } catch (e: Exception) {
+                                Log.e(TAG, "Failed to dismiss hidden notification $dismissKey", e)
+                            }
+                        }
                     },
                 )
             }
@@ -2369,7 +2422,7 @@ private fun NotificationItem(
     val haptics = rememberExpressiveHaptics()
 
     Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
         shape = shape,
         modifier = Modifier
             .fillMaxWidth()
@@ -2461,6 +2514,7 @@ private fun NotificationItem(
                         haptics.performStepTick()
                         onDismiss()
                     },
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
                 ) {
                     Text(
                         text = stringResource(R.string.action_dismiss),
@@ -2476,6 +2530,7 @@ private fun NotificationItem(
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Default.OpenInNew,
@@ -2588,8 +2643,25 @@ private fun launchApp(context: Context, packageName: String, userId: Int = 0) {
     }
 }
 
-private object AppIconCache {
-    private val cache = LruCache<String, Painter>(1024)
+internal object AppIconCache {
+    private const val MAX_CACHE_BYTES = 16 * 1024 * 1024
+
+    private data class CachedIcon(
+        val painter: Painter,
+        val byteCount: Int,
+    )
+
+    private val cache = object : LruCache<String, CachedIcon>(MAX_CACHE_BYTES) {
+        override fun sizeOf(key: String, value: CachedIcon): Int =
+            value.byteCount.coerceAtLeast(1)
+    }
+
+    fun getCached(packageName: String, userId: Int): Painter? =
+        cache.get("${packageName}_$userId")?.painter
+
+    fun evictAll() {
+        cache.evictAll()
+    }
 
     fun loadIconPainter(
         packageName: String,
@@ -2599,28 +2671,56 @@ private object AppIconCache {
         targetPx: Int,
     ): Painter {
         val key = "${packageName}_$userId"
-        val cached = cache.get(key)
-        if (cached != null) return cached
+        cache.get(key)?.let { return it.painter }
 
         val shadowedDrawable = try {
             iconDrawableFactory.getShadowedIcon(icon)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "getShadowedIcon failed for $packageName", e)
             icon
         }
 
-        val bitmapWidth =
-            if (shadowedDrawable.intrinsicWidth > 0) shadowedDrawable.intrinsicWidth else targetPx * 2
-        val bitmapHeight =
-            if (shadowedDrawable.intrinsicHeight > 0) shadowedDrawable.intrinsicHeight else targetPx * 2
+        val maxDim = targetPx.coerceIn(48, 192)
+        val bitmapWidth = shadowedDrawable.intrinsicWidth
+            .takeIf { it > 0 }
+            ?.coerceAtMost(maxDim)
+            ?: maxDim
+        val bitmapHeight = shadowedDrawable.intrinsicHeight
+            .takeIf { it > 0 }
+            ?.coerceAtMost(maxDim)
+            ?: maxDim
         val bitmap = shadowedDrawable.toBitmap(bitmapWidth, bitmapHeight, Bitmap.Config.ARGB_8888)
         val painter = BitmapPainter(bitmap.asImageBitmap(), filterQuality = FilterQuality.High)
-        cache.put(key, painter)
+        cache.put(key, CachedIcon(painter, bitmap.allocationByteCount))
         return painter
     }
 }
 
 @Composable
-internal fun rememberAppIconPainter(app: AppInfo): Painter = app.iconPainter
+internal fun rememberAppIconPainter(app: AppInfo): Painter {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val targetPx = remember(density) { with(density) { 52.dp.roundToPx() } }
+    val initial = remember(app.key) {
+        AppIconCache.getCached(app.packageName, app.userId)
+            ?: app.iconPainter.takeIf { it !== EmptyPainter }
+            ?: EmptyPainter
+    }
+    val painter by produceState<Painter>(initialValue = initial, app.key, targetPx) {
+        if (value !== EmptyPainter) return@produceState
+        value = withContext(Dispatchers.Default) {
+            val factory = IconDrawableFactory.newInstance(context.applicationContext)
+            AppIconCache.loadIconPainter(
+                packageName = app.packageName,
+                userId = app.userId,
+                icon = app.icon,
+                iconDrawableFactory = factory,
+                targetPx = targetPx,
+            )
+        }
+    }
+    return painter
+}
 
 @Composable
 internal fun rememberDrawablePainter(drawable: Drawable?): Painter = remember(drawable) {

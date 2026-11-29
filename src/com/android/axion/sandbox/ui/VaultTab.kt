@@ -17,8 +17,10 @@
 
 package com.android.axion.sandbox.ui
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.BackHandler
@@ -37,7 +39,12 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -123,6 +130,7 @@ import com.android.axion.compose.preferences.preferenceShape
 import com.android.axion.compose.theme.withTabularNums
 import com.android.axion.sandbox.R
 import com.android.axion.sandbox.io.FileVaultManager
+import com.android.axion.sandbox.io.VaultAccessController
 import com.android.axion.sandbox.io.VaultFile
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
@@ -162,7 +170,7 @@ fun VaultTab(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val haptics = rememberExpressiveHaptics()
-    val vaultManager = remember { FileVaultManager(context) }
+    val vaultManager = remember(context) { FileVaultManager.getInstance(context) }
     val snackbarHostState = remember { SnackbarHostState() }
     var files by remember { mutableStateOf<List<VaultFile>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
@@ -224,10 +232,13 @@ fun VaultTab(
             scope.launch(Dispatchers.IO) {
                 var importedCount = 0
                 var failedCount = 0
+                var keptOriginals = 0
                 try {
                     uris.forEach { uri ->
-                        if (vaultManager.importFile(uri)) {
+                        val result = vaultManager.importFileDetailed(uri)
+                        if (result.imported) {
                             importedCount++
+                            if (!result.originalDeleted) keptOriginals++
                         } else {
                             failedCount++
                         }
@@ -238,6 +249,7 @@ fun VaultTab(
                         refreshFiles()
                         val msg = when {
                             failedCount > 0 -> context.getString(R.string.vault_import_error)
+                            keptOriginals > 0 -> context.getString(R.string.vault_import_original_kept)
                             importedCount > 0 -> context.getString(R.string.vault_import_success, importedCount)
                             else -> null
                         }
@@ -327,7 +339,14 @@ fun VaultTab(
     fun handleOpenFile(file: VaultFile) {
         haptics.performStepTick()
         onPickingFilesChange(true)
-        openVaultFileInternal(context, file, vaultContentUri(file))
+        VaultAccessController.grantSingleFileAccess(file.id)
+        if (!openVaultFileInternal(context, file, vaultContentUri(file))) {
+            VaultAccessController.revokeSingleFileAccess()
+            onPickingFilesChange(false)
+            scope.launch {
+                snackbarHostState.showSnackbar(context.getString(R.string.vault_no_app_found))
+            }
+        }
     }
 
     val videos = remember(files) { files.filter { it.mimeType.startsWith("video/") } }
@@ -349,7 +368,11 @@ fun VaultTab(
 
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
+    ) {
         if (isLoading) {
             VaultLoadingScreen()
         } else if (files.isEmpty()) {
@@ -653,7 +676,7 @@ private fun MediaGridItem(
             .aspectRatio(1f)
             .clip(RoundedCornerShape(cornerDp))
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .background(MaterialTheme.colorScheme.surfaceContainerLow),
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
     ) {
         if (bitmap != null) {
             Image(
@@ -727,7 +750,7 @@ private fun FileListItem(
         color = if (isSelected) {
             MaterialTheme.colorScheme.secondaryContainer
         } else {
-            MaterialTheme.colorScheme.surfaceContainerLow
+            MaterialTheme.colorScheme.surfaceContainerHigh
         },
         shape = shape,
     ) {
@@ -788,8 +811,8 @@ private fun FileListItem(
 private fun vaultContentUri(file: VaultFile): Uri =
     Uri.parse("content://$VAULT_AUTHORITY/${file.id}")
 
-private fun openVaultFileInternal(context: Context, file: VaultFile, uri: Uri) {
-    try {
+private fun openVaultFileInternal(context: Context, file: VaultFile, uri: Uri): Boolean {
+    return try {
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, file.mimeType)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -797,10 +820,20 @@ private fun openVaultFileInternal(context: Context, file: VaultFile, uri: Uri) {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         }
+        if (intent.resolveActivity(context.packageManager) == null) {
+            Log.w("VaultTab", "No viewer found for mime=${file.mimeType}")
+            return false
+        }
         val chooser = Intent.createChooser(intent, context.getString(R.string.vault_open_with))
         chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(chooser)
-    } catch (_: Exception) {
+        true
+    } catch (e: ActivityNotFoundException) {
+        Log.w("VaultTab", "No activity found to open vault file mime=${file.mimeType}", e)
+        false
+    } catch (e: Exception) {
+        Log.e("VaultTab", "Failed to open vault file id=${file.id}", e)
+        false
     }
 }
 
@@ -825,6 +858,7 @@ private fun LockedVaultScreen(onUnlockRequest: () -> Unit) {
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
             .padding(bottom = navBarBottom + 88.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -867,6 +901,7 @@ private fun LockedVaultScreen(onUnlockRequest: () -> Unit) {
                 restingPreset = ExpressiveShapePreset.PILL,
                 pressedPreset = ExpressiveShapePreset.SQUIRCLE,
                 selectedPreset = ExpressiveShapePreset.PILL,
+                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
                 leadingIcon = {
                     Icon(
                         imageVector = Icons.Filled.LockOpen,

@@ -55,13 +55,15 @@ class AuthLifecycleStateMachineTest {
     }
 
     @Test(timeout = 5_000)
-    fun biometricFailureClearsPromptShowingAndAllowsRetrySuccess() {
+    fun biometricFailureKeepsPromptShowingAndAllowsRetrySuccess() {
         val sm = AuthLifecycleStateMachine()
         assertTrue(sm.beginBiometricPrompt())
         assertFalse(sm.shouldCancelOnPause())
 
         sm.onBiometricFailed()
-        assertEquals(AuthLifecycleStateMachine.AuthState.IDLE, sm.state)
+        assertEquals(AuthLifecycleStateMachine.AuthState.PROMPT_SHOWING, sm.state)
+        assertFalse("onPause must not cancel while prompt stays open for retry", sm.shouldCancelOnPause())
+        assertFalse("onUserLeaveHint must not cancel while prompt stays open for retry", sm.shouldCancelOnUserLeaveHint())
 
         // Subsequent retry on the still-open prompt can still succeed cleanly.
         assertTrue(sm.onBiometricSucceeded())
@@ -89,5 +91,16 @@ class AuthLifecycleStateMachineTest {
         val shouldCancel = sm.onBiometricError(stayOnCredentialScreen = false)
         assertTrue(shouldCancel)
         assertEquals(AuthLifecycleStateMachine.AuthState.IDLE, sm.state)
+    }
+
+    @Test(timeout = 5_000)
+    fun resetForNewIntentRestoresIdleFromFinished() {
+        val sm = AuthLifecycleStateMachine()
+        assertTrue(sm.markFinished())
+        assertEquals(AuthLifecycleStateMachine.AuthState.FINISHED, sm.state)
+
+        sm.resetForNewIntent()
+        assertEquals(AuthLifecycleStateMachine.AuthState.IDLE, sm.state)
+        assertTrue(sm.beginBiometricPrompt())
     }
 }

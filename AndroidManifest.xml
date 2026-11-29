@@ -15,6 +15,7 @@
     <uses-permission android:name="android.permission.UPDATE_APP_OPS_STATS" />
     <uses-permission android:name="android.permission.GET_APP_OPS_STATS" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <uses-permission android:name="android.permission.INTERACT_ACROSS_USERS" />
     <uses-permission android:name="android.permission.INTERNAL_SYSTEM_WINDOW" />
     <uses-permission android:name="android.permission.REAL_GET_TASKS" />
     <uses-permission android:name="android.permission.GET_DETAILED_TASKS" />
@@ -38,6 +39,7 @@
         <activity
             android:exported="true"
             android:process=":auth"
+            android:permission="android.permission.INTERNAL_SYSTEM_WINDOW"
             android:name="com.android.axion.sandbox.AuthenticateActivity"
             android:clearTaskOnLaunch="true"
             android:configChanges="smallestScreenSize|screenSize|uiMode|screenLayout|orientation"

@@ -291,4 +291,11 @@
     <string name="vault_open_with">Open with</string>
     <string name="vault_video_indicator">Video</string>
     <string name="vault_selected_indicator">Selected</string>
+    <string name="pattern_dot_description">Row %1$d, column %2$d</string>
+    <string name="pattern_dot_selected_description">Row %1$d, column %2$d, selected</string>
+    <string name="pattern_action_clear">Clear</string>
+    <string name="pattern_action_submit">Submit</string>
+    <string name="vault_no_app_found">No app available to open this file</string>
+    <string name="vault_import_original_kept">Imported to vault, but the original file could not be deleted</string>
+    <string name="auth_biometric_error">Biometric authentication unavailable</string>
 </resources>
