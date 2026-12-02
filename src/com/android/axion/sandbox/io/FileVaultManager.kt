@@ -17,7 +17,6 @@ package com.android.axion.sandbox.io
 
 import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.graphics.Bitmap
@@ -30,9 +29,11 @@ import android.hardware.security.keymint.KeyPurpose
 import android.hardware.security.keymint.PaddingMode
 import android.hardware.security.keymint.Tag
 import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -49,6 +50,7 @@ import android.system.keystore2.KeyDescriptor
 import android.util.Log
 import android.util.LruCache
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -64,8 +66,16 @@ internal object VaultAccessController {
     @Volatile
     private var unlocked = false
 
+    @Volatile
+    private var grantedFileId: String? = null
+
+    @Volatile
+    private var grantedUntilElapsedMs: Long = 0L
+
     fun unlock() {
         unlocked = true
+        grantedFileId = null
+        grantedUntilElapsedMs = 0L
     }
 
     fun lock(context: Context) {
@@ -73,15 +83,38 @@ internal object VaultAccessController {
         FileVaultManager.clearDecryptedCache(context)
     }
 
+    fun grantSingleFileAccess(fileId: String, ttlMs: Long = 15_000L) {
+        grantedFileId = fileId
+        grantedUntilElapsedMs = SystemClock.elapsedRealtime() + ttlMs
+    }
+
+    fun revokeSingleFileAccess() {
+        grantedFileId = null
+        grantedUntilElapsedMs = 0L
+    }
+
     fun isUnlocked(): Boolean = unlocked
+
+    fun isUnlockedForFile(fileId: String): Boolean {
+        if (unlocked) return true
+        val activeId = grantedFileId
+        val deadline = grantedUntilElapsedMs
+        return activeId != null && activeId == fileId && SystemClock.elapsedRealtime() <= deadline
+    }
 }
 
-class FileVaultManager(private val context: Context) {
+data class VaultImportResult(
+    val imported: Boolean,
+    val originalDeleted: Boolean,
+)
+
+class FileVaultManager(context: Context) {
+    private val appContext: Context = context.applicationContext
     private val KEY_ALIAS = "ax_vault_master_key"
     private val ALGORITHM = "AES/GCM/NoPadding"
     private val IO_BUFFER_SIZE = 32768
 
-    private val dbHelper = VaultDbHelper(context)
+    private val dbHelper = VaultDbHelper(appContext)
 
     companion object {
         private const val TAG = "FileVaultManager"
@@ -89,15 +122,37 @@ class FileVaultManager(private val context: Context) {
         private const val LEGACY_BRIDGE_DIR_NAME = "vault_bridge"
         private const val MEDIA_BRIDGE_DIR_NAME = "AxionVaultBridge"
         private const val MEDIA_BRIDGE_PREFIX = "vault_"
+        private const val THUMB_CACHE_DIR = "thumb_cache"
+        private const val THUMB_ENC_SUFFIX = ".enc"
         private const val IV_SIZE = 12
         private const val GCM_TAG_SIZE = 16
-        private val thumbnailCache = LruCache<String, Bitmap>(50)
+        private const val THUMB_CACHE_MAX_BYTES = 16 * 1024 * 1024
+
+        @Volatile
+        private var instance: FileVaultManager? = null
+
+        fun getInstance(context: Context): FileVaultManager =
+            instance ?: synchronized(this) {
+                instance ?: FileVaultManager(context.applicationContext).also { instance = it }
+            }
+
+        private val thumbnailCache = object : LruCache<String, Bitmap>(THUMB_CACHE_MAX_BYTES) {
+            override fun sizeOf(key: String, value: Bitmap): Int =
+                value.allocationByteCount.coerceAtLeast(1)
+        }
+
+        internal fun trimThumbnailCache() {
+            thumbnailCache.evictAll()
+        }
 
         internal fun clearDecryptedCache(context: Context) {
-            clearMediaBridge(context)
-            clearLegacyBridgeDirs(context)
-            File(context.cacheDir, "thumb_cache").deleteRecursively()
-            context.cacheDir.listFiles { file -> file.name.startsWith("v_thumb_") }?.forEach { it.delete() }
+            val appCtx = context.applicationContext
+            clearMediaBridge(appCtx)
+            clearLegacyBridgeDirs(appCtx)
+            File(appCtx.cacheDir, THUMB_CACHE_DIR).deleteRecursively()
+            appCtx.cacheDir.listFiles { file ->
+                file.name.startsWith("v_thumb_") || file.name.startsWith("vault_")
+            }?.forEach { it.delete() }
             thumbnailCache.evictAll()
         }
 
@@ -154,11 +209,15 @@ class FileVaultManager(private val context: Context) {
             }
         }
     }
-    
+
     private val vaultDir: File by lazy {
-        File(context.filesDir, "vault").apply {
+        File(appContext.filesDir, "vault").apply {
             if (!exists()) mkdirs()
-            try { File(this, ".nomedia").createNewFile() } catch (e: Exception) {}
+            try {
+                File(this, ".nomedia").createNewFile()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to create .nomedia in vault directory", e)
+            }
         }
     }
 
@@ -166,6 +225,24 @@ class FileVaultManager(private val context: Context) {
 
     init {
         ensureKeyExists()
+        purgeLegacyPlaintextThumbnails()
+    }
+
+    fun close() {
+        dbHelper.close()
+    }
+
+    private fun purgeLegacyPlaintextThumbnails() {
+        try {
+            val thumbDir = File(appContext.cacheDir, THUMB_CACHE_DIR)
+            if (thumbDir.exists()) {
+                thumbDir.listFiles { file -> !file.name.endsWith(THUMB_ENC_SUFFIX) }?.forEach {
+                    it.delete()
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to purge legacy plaintext thumbnails", e)
+        }
     }
 
     private fun ensureKeyExists() {
@@ -173,24 +250,33 @@ class FileVaultManager(private val context: Context) {
             val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
             if (!keyStore.containsAlias(KEY_ALIAS)) {
                 val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-                keyGenerator.init(KeyGenParameterSpec.Builder(KEY_ALIAS, 
-                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .build())
+                keyGenerator.init(
+                    KeyGenParameterSpec.Builder(
+                        KEY_ALIAS,
+                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                    )
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .build()
+                )
                 keyGenerator.generateKey()
             }
-        } catch (e: Exception) {}
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to ensure vault master key exists", e)
+        }
     }
 
     private fun getSecretKey(): SecretKey? {
         return try {
             val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
             (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
-        } catch (e: Exception) { null }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to retrieve vault master key", e)
+            null
+        }
     }
 
-    private fun decryptToOutput(vaultFile: VaultFile, output: OutputStream): Boolean {
+    internal fun decryptToOutput(vaultFile: VaultFile, output: OutputStream): Boolean {
         var operation: KeyStoreOperation? = null
         var finished = false
         return try {
@@ -260,12 +346,12 @@ class FileVaultManager(private val context: Context) {
         }
 
     internal fun openDecryptedFile(vaultFile: VaultFile): ParcelFileDescriptor? {
-        if (!VaultAccessController.isUnlocked()) {
+        if (!VaultAccessController.isUnlockedForFile(vaultFile.id)) {
             Log.w(TAG, "openDecryptedFile denied locked id=${vaultFile.id}")
             return null
         }
 
-        val tempFile = File.createTempFile("vault_", ".tmp", context.cacheDir)
+        val tempFile = File.createTempFile("vault_", ".tmp", appContext.cacheDir)
         var writer: ParcelFileDescriptor? = null
         var reader: ParcelFileDescriptor? = null
         return try {
@@ -281,7 +367,7 @@ class FileVaultManager(private val context: Context) {
                 decryptToOutput(vaultFile, output)
             }
             writer = null
-            if (!decrypted || !VaultAccessController.isUnlocked()) {
+            if (!decrypted || !VaultAccessController.isUnlockedForFile(vaultFile.id)) {
                 null
             } else {
                 Os.lseek(inputDescriptor.fileDescriptor, 0, OsConstants.SEEK_SET)
@@ -305,37 +391,74 @@ class FileVaultManager(private val context: Context) {
             val cipher = Cipher.getInstance(ALGORITHM)
             val json = FileInputStream(metadataFile).use { fis ->
                 val iv = ByteArray(IV_SIZE)
-                if (fis.read(iv) != IV_SIZE) return
+                if (fis.read(iv) != IV_SIZE) {
+                    Log.w(TAG, "migrateLegacyIfNeeded: short IV; preserving metadata.json")
+                    return
+                }
                 cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
                 val data = fis.readBytes()
                 val decrypted = cipher.doFinal(data)
                 JSONObject(String(decrypted, Charsets.UTF_8))
             }
-            val keys = json.keys()
-            while (keys.hasNext()) {
-                val id = keys.next()
-                val entry = json.optJSONObject(id) ?: continue
-                dbHelper.insertFile(id, entry.optString("name", "Unknown"), 
-                    entry.optLong("size", 0L), entry.optString("mime", "application/octet-stream"), 
-                    entry.optString("path", null))
+
+            var expectedEntries = 0
+            var migratedEntries = 0
+            val db = dbHelper.writableDatabase
+            db.beginTransaction()
+            try {
+                val keys = json.keys()
+                while (keys.hasNext()) {
+                    val id = keys.next()
+                    val entry = json.optJSONObject(id) ?: continue
+                    expectedEntries++
+                    val inserted = dbHelper.insertFileInDb(
+                        db,
+                        id,
+                        entry.optString("name", "Unknown"),
+                        entry.optLong("size", 0L),
+                        entry.optString("mime", "application/octet-stream"),
+                        entry.optString("path", "").ifEmpty { null },
+                    )
+                    if (inserted) migratedEntries++
+                }
+                if (migratedEntries == expectedEntries) {
+                    db.setTransactionSuccessful()
+                } else {
+                    Log.e(
+                        TAG,
+                        "migrateLegacyIfNeeded: row count mismatch ($migratedEntries/$expectedEntries); aborting migration",
+                    )
+                    return
+                }
+            } finally {
+                db.endTransaction()
             }
-            metadataFile.renameTo(File(vaultDir, "metadata.json.migrated"))
-        } catch (e: Exception) { metadataFile.delete() }
+
+            val migratedFile = File(vaultDir, "metadata.json.migrated")
+            if (!metadataFile.renameTo(migratedFile)) {
+                Log.w(TAG, "migrateLegacyIfNeeded: failed to rename metadata.json after commit")
+            }
+        } catch (e: Exception) {
+            // Never delete legacy metadata.json on failure to avoid permanent data loss.
+            Log.e(TAG, "migrateLegacyIfNeeded failed; preserving metadata.json", e)
+        }
     }
 
-    fun importFile(uri: Uri): Boolean {
+    fun importFile(uri: Uri): Boolean = importFileDetailed(uri).imported
+
+    fun importFileDetailed(uri: Uri): VaultImportResult {
+        val fileId = UUID.randomUUID().toString()
+        val destFile = File(vaultDir, "$fileId.bin")
         return try {
             val originalName = getFileName(uri) ?: "file_${System.currentTimeMillis()}"
             val mimeType = resolveMimeType(originalName, uri)
-            val fileId = UUID.randomUUID().toString()
-            val destFile = File(vaultDir, "$fileId.bin")
             val originalPath = getFilePathFromUri(uri)
-            
-            val key = getSecretKey() ?: return false
+
+            val key = getSecretKey() ?: return VaultImportResult(imported = false, originalDeleted = false)
             val cipher = Cipher.getInstance(ALGORITHM)
             cipher.init(Cipher.ENCRYPT_MODE, key)
             var size = 0L
-            context.contentResolver.openInputStream(uri)?.use { isStream ->
+            val opened = appContext.contentResolver.openInputStream(uri)?.use { isStream ->
                 FileOutputStream(destFile).use { fos ->
                     fos.write(cipher.iv)
                     val buffer = ByteArray(IO_BUFFER_SIZE)
@@ -350,81 +473,151 @@ class FileVaultManager(private val context: Context) {
                     if (finalBlock != null) fos.write(finalBlock)
                     fos.flush()
                 }
-            } ?: return false
-            
+                true
+            } ?: false
+
+            if (!opened) {
+                destFile.delete()
+                return VaultImportResult(imported = false, originalDeleted = false)
+            }
+
             dbHelper.insertFile(fileId, originalName, size, mimeType, originalPath)
-            cleanupOriginal(uri, originalPath)
-            true
-        } catch (e: Exception) { false }
+            val originalDeleted = cleanupOriginal(uri, originalPath)
+            VaultImportResult(imported = true, originalDeleted = originalDeleted)
+        } catch (e: Exception) {
+            Log.e(TAG, "importFile failed for uri=$uri", e)
+            if (destFile.exists()) {
+                destFile.delete()
+            }
+            VaultImportResult(imported = false, originalDeleted = false)
+        }
     }
 
     private fun resolveMimeType(name: String, uri: Uri): String {
         return when {
             name.endsWith(".apk", true) -> "application/vnd.android.package-archive"
             name.endsWith(".pdf", true) -> "application/pdf"
-            else -> context.contentResolver.getType(uri) ?: "application/octet-stream"
+            else -> appContext.contentResolver.getType(uri) ?: "application/octet-stream"
         }
     }
 
-    private fun cleanupOriginal(uri: Uri, path: String?) {
-        try {
-            val safDeleted = try { DocumentsContract.deleteDocument(context.contentResolver, uri) } catch (e: Exception) { false }
-            if (!safDeleted && path != null) {
+    private fun cleanupOriginal(uri: Uri, path: String?): Boolean {
+        return try {
+            val safDeleted = try {
+                DocumentsContract.deleteDocument(appContext.contentResolver, uri)
+            } catch (e: Exception) {
+                Log.w(TAG, "DocumentsContract.deleteDocument failed for $uri", e)
+                false
+            }
+            if (safDeleted) return true
+            if (path != null) {
                 val file = File(path)
                 if (file.exists() && file.delete()) {
-                    context.contentResolver.delete(MediaStore.Files.getContentUri("external"), "_data=?", arrayOf(path))
+                    try {
+                        appContext.contentResolver.delete(
+                            MediaStore.Files.getContentUri("external"),
+                            "_data=?",
+                            arrayOf(path)
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to remove MediaStore row for $path", e)
+                    }
+                    return true
                 }
             }
-        } catch (e: Exception) {}
+            Log.w(TAG, "Could not delete original plaintext file uri=$uri path=$path")
+            false
+        } catch (e: Exception) {
+            Log.w(TAG, "cleanupOriginal failed uri=$uri path=$path", e)
+            false
+        }
     }
 
     fun restoreFiles(vaultFiles: List<VaultFile>): Int {
         var count = 0
         vaultFiles.forEach { if (restoreFile(it)) count++ }
-        if (count > 0) clearDecryptedCache(context)
+        if (count > 0) clearDecryptedCache(appContext)
         return count
     }
 
+    private fun resolveUniqueTargetFile(desired: File): File {
+        if (!desired.exists()) return desired
+        val parent = desired.parentFile ?: return desired
+        val baseName = desired.nameWithoutExtension
+        val ext = desired.extension
+        var suffix = 1
+        while (suffix < 10_000) {
+            val candidateName = if (ext.isNotEmpty()) {
+                "$baseName ($suffix).$ext"
+            } else {
+                "$baseName ($suffix)"
+            }
+            val candidate = File(parent, candidateName)
+            if (!candidate.exists()) return candidate
+            suffix++
+        }
+        return File(parent, "${UUID.randomUUID()}_${desired.name}")
+    }
+
     fun restoreFile(vaultFile: VaultFile): Boolean {
-        val targetFile = if (!vaultFile.originalPath.isNullOrEmpty()) {
+        val desiredTarget = if (!vaultFile.originalPath.isNullOrEmpty()) {
             val originalFile = File(vaultFile.originalPath)
             originalFile.parentFile?.mkdirs()
             originalFile
         } else {
-            val restoreDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Vault_Restored").apply { if (!exists()) mkdirs() }
+            val restoreDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "Vault_Restored"
+            ).apply { if (!exists()) mkdirs() }
             File(restoreDir, vaultFile.name)
         }
+        val targetFile = resolveUniqueTargetFile(desiredTarget)
+        val parentDir = targetFile.parentFile ?: return false
+        val stagingFile = File(parentDir, ".vault_restore_${UUID.randomUUID()}.tmp")
 
         val decryptedFile = openDecryptedFile(vaultFile) ?: return false
         return try {
             ParcelFileDescriptor.AutoCloseInputStream(decryptedFile).use { input ->
-                FileOutputStream(targetFile).use { output ->
+                FileOutputStream(stagingFile).use { output ->
                     input.copyTo(output, IO_BUFFER_SIZE)
                     output.flush()
                 }
             }
-            val scanIntent = Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE).apply {
-                data = Uri.fromFile(targetFile)
+            if (!stagingFile.renameTo(targetFile)) {
+                Log.e(TAG, "restoreFile: failed atomic rename to ${targetFile.absolutePath}")
+                stagingFile.delete()
+                return false
             }
-            context.sendBroadcast(scanIntent)
+            MediaScannerConnection.scanFile(
+                appContext,
+                arrayOf(targetFile.absolutePath),
+                arrayOf(vaultFile.mimeType),
+                null
+            )
             deleteFile(vaultFile)
             true
         } catch (e: Exception) {
-            targetFile.delete()
+            Log.e(TAG, "restoreFile failed for id=${vaultFile.id}", e)
+            if (stagingFile.exists()) {
+                stagingFile.delete()
+            }
             false
         }
     }
 
     fun deleteFiles(vaultFiles: List<VaultFile>) {
         vaultFiles.forEach { deleteFile(it) }
-        if (vaultFiles.isNotEmpty()) clearDecryptedCache(context)
+        if (vaultFiles.isNotEmpty()) clearDecryptedCache(appContext)
     }
 
     fun deleteFile(vaultFile: VaultFile): Boolean {
         dbHelper.deleteFile(vaultFile.id)
         thumbnailCache.remove(vaultFile.id)
-        File(context.cacheDir, "thumb_cache/${vaultFile.id}").delete()
-        File(context.cacheDir, "thumb_cache/${vaultFile.id}_v").delete()
+        thumbnailCache.remove(vaultFile.id + "_v")
+        File(appContext.cacheDir, "$THUMB_CACHE_DIR/${vaultFile.id}$THUMB_ENC_SUFFIX").delete()
+        File(appContext.cacheDir, "$THUMB_CACHE_DIR/${vaultFile.id}_v$THUMB_ENC_SUFFIX").delete()
+        File(appContext.cacheDir, "$THUMB_CACHE_DIR/${vaultFile.id}").delete()
+        File(appContext.cacheDir, "$THUMB_CACHE_DIR/${vaultFile.id}_v").delete()
         return vaultFile.file.delete()
     }
 
@@ -440,7 +633,10 @@ class FileVaultManager(private val context: Context) {
         return dbFiles.mapNotNull { entry ->
             val binFile = binFiles[entry.id]
             if (binFile != null) attachFile(entry, binFile)
-            else { dbHelper.deleteFile(entry.id); null }
+            else {
+                dbHelper.deleteFile(entry.id)
+                null
+            }
         }
     }
 
@@ -450,17 +646,56 @@ class FileVaultManager(private val context: Context) {
         return entry.copy(size = size, file = file)
     }
 
+    private fun readEncryptedThumbnail(cacheKey: String): Bitmap? {
+        if (!VaultAccessController.isUnlocked()) return null
+        val thumbFile = File(File(appContext.cacheDir, THUMB_CACHE_DIR), "$cacheKey$THUMB_ENC_SUFFIX")
+        if (!thumbFile.exists()) return null
+        return try {
+            val key = getSecretKey() ?: return null
+            FileInputStream(thumbFile).use { fis ->
+                val iv = ByteArray(IV_SIZE)
+                if (fis.read(iv) != IV_SIZE) return null
+                val cipher = Cipher.getInstance(ALGORITHM)
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+                val decrypted = cipher.doFinal(fis.readBytes())
+                BitmapFactory.decodeByteArray(decrypted, 0, decrypted.size)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "readEncryptedThumbnail failed for $cacheKey", e)
+            thumbFile.delete()
+            null
+        }
+    }
+
+    private fun writeEncryptedThumbnail(cacheKey: String, bitmap: Bitmap) {
+        if (!VaultAccessController.isUnlocked()) return
+        try {
+            val key = getSecretKey() ?: return
+            val thumbDir = File(appContext.cacheDir, THUMB_CACHE_DIR).apply { if (!exists()) mkdirs() }
+            val thumbFile = File(thumbDir, "$cacheKey$THUMB_ENC_SUFFIX")
+            val jpegStream = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 70, jpegStream)
+            val plaintext = jpegStream.toByteArray()
+            val cipher = Cipher.getInstance(ALGORITHM)
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val encrypted = cipher.doFinal(plaintext)
+            FileOutputStream(thumbFile).use { fos ->
+                fos.write(cipher.iv)
+                fos.write(encrypted)
+                fos.flush()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "writeEncryptedThumbnail failed for $cacheKey", e)
+        }
+    }
+
     fun decryptToBitmap(vaultFile: VaultFile): Bitmap? {
+        if (!VaultAccessController.isUnlocked()) return null
         thumbnailCache.get(vaultFile.id)?.let { return it }
 
-        val thumbCache = File(context.cacheDir, "thumb_cache").apply { if (!exists()) mkdirs() }
-        val cachedThumb = File(thumbCache, vaultFile.id)
-        if (cachedThumb.exists()) {
-            val bitmap = BitmapFactory.decodeFile(cachedThumb.absolutePath)
-            if (bitmap != null) {
-                thumbnailCache.put(vaultFile.id, bitmap)
-                return bitmap
-            }
+        readEncryptedThumbnail(vaultFile.id)?.let { bitmap ->
+            thumbnailCache.put(vaultFile.id, bitmap)
+            return bitmap
         }
 
         return try {
@@ -468,29 +703,26 @@ class FileVaultManager(private val context: Context) {
             ParcelFileDescriptor.AutoCloseInputStream(decryptedFile).use { input ->
                 val options = BitmapFactory.Options().apply { inSampleSize = 4 }
                 val bitmap = BitmapFactory.decodeStream(input, null, options)
-                if (bitmap != null) {
+                if (bitmap != null && VaultAccessController.isUnlocked()) {
                     thumbnailCache.put(vaultFile.id, bitmap)
-                    FileOutputStream(cachedThumb).use { fos ->
-                        bitmap.compress(Bitmap.CompressFormat.JPEG, 70, fos)
-                    }
+                    writeEncryptedThumbnail(vaultFile.id, bitmap)
                 }
                 bitmap
             }
-        } catch (e: Exception) { null }
+        } catch (e: Exception) {
+            Log.w(TAG, "decryptToBitmap failed id=${vaultFile.id}", e)
+            null
+        }
     }
 
     fun decryptToVideoThumbnail(vaultFile: VaultFile): Bitmap? {
+        if (!VaultAccessController.isUnlocked()) return null
         val cacheKey = vaultFile.id + "_v"
         thumbnailCache.get(cacheKey)?.let { return it }
 
-        val thumbCache = File(context.cacheDir, "thumb_cache").apply { if (!exists()) mkdirs() }
-        val cachedThumb = File(thumbCache, cacheKey)
-        if (cachedThumb.exists()) {
-            val bitmap = BitmapFactory.decodeFile(cachedThumb.absolutePath)
-            if (bitmap != null) {
-                thumbnailCache.put(cacheKey, bitmap)
-                return bitmap
-            }
+        readEncryptedThumbnail(cacheKey)?.let { bitmap ->
+            thumbnailCache.put(cacheKey, bitmap)
+            return bitmap
         }
 
         return try {
@@ -504,18 +736,19 @@ class FileVaultManager(private val context: Context) {
                     retriever.release()
                 }
             }
-            if (bitmap != null) {
+            if (bitmap != null && VaultAccessController.isUnlocked()) {
                 thumbnailCache.put(cacheKey, bitmap)
-                FileOutputStream(cachedThumb).use { fos ->
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 70, fos)
-                }
+                writeEncryptedThumbnail(cacheKey, bitmap)
             }
             bitmap
-        } catch (e: Exception) { null }
+        } catch (e: Exception) {
+            Log.w(TAG, "decryptToVideoThumbnail failed id=${vaultFile.id}", e)
+            null
+        }
     }
 
     private fun getFileName(uri: Uri): String? {
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+        appContext.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
                 val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 if (index != -1) return cursor.getString(index)
@@ -526,7 +759,7 @@ class FileVaultManager(private val context: Context) {
 
     private fun getFilePathFromUri(uri: Uri): String? {
         if (uri.scheme != "content") return uri.path
-        context.contentResolver.query(uri, arrayOf("_data"), null, null, null)?.use { cursor ->
+        appContext.contentResolver.query(uri, arrayOf("_data"), null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
                 val index = cursor.getColumnIndex("_data")
                 if (index != -1) return cursor.getString(index)
@@ -539,14 +772,32 @@ class FileVaultManager(private val context: Context) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL("CREATE TABLE files (id TEXT PRIMARY KEY, name TEXT, size INTEGER, mime TEXT, path TEXT, added INTEGER)")
         }
+
         override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) {}
+
         fun insertFile(id: String, name: String, size: Long, mime: String, path: String?) {
-            val values = ContentValues().apply {
-                put("id", id); put("name", name); put("size", size)
-                put("mime", mime); put("path", path); put("added", System.currentTimeMillis())
-            }
-            writableDatabase.insertWithOnConflict("files", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            insertFileInDb(writableDatabase, id, name, size, mime, path)
         }
+
+        fun insertFileInDb(
+            db: SQLiteDatabase,
+            id: String,
+            name: String,
+            size: Long,
+            mime: String,
+            path: String?,
+        ): Boolean {
+            val values = ContentValues().apply {
+                put("id", id)
+                put("name", name)
+                put("size", size)
+                put("mime", mime)
+                put("path", path)
+                put("added", System.currentTimeMillis())
+            }
+            return db.insertWithOnConflict("files", null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L
+        }
+
         fun getFileById(id: String): VaultFile? {
             readableDatabase.query("files", null, "id=?", arrayOf(id), null, null, null).use { cursor ->
                 if (cursor.moveToFirst()) {
@@ -561,15 +812,31 @@ class FileVaultManager(private val context: Context) {
 
         fun getAllFiles(): List<VaultFile> {
             val list = mutableListOf<VaultFile>()
-            readableDatabase.query("files", arrayOf("id", "name", "size", "mime", "path", "added"), null, null, null, null, "added DESC").use { cursor ->
+            readableDatabase.query(
+                "files",
+                arrayOf("id", "name", "size", "mime", "path", "added"),
+                null,
+                null,
+                null,
+                null,
+                "added DESC"
+            ).use { cursor ->
                 while (cursor.moveToNext()) {
-                    list.add(VaultFile(cursor.getString(0), cursor.getString(1), cursor.getLong(2),
-                        cursor.getString(3), cursor.getString(4), File(""), cursor.getLong(5)))
+                    list.add(
+                        VaultFile(
+                            cursor.getString(0), cursor.getString(1), cursor.getLong(2),
+                            cursor.getString(3), cursor.getString(4), File(""), cursor.getLong(5)
+                        )
+                    )
                 }
             }
             return list
         }
-        fun deleteFile(id: String) { writableDatabase.delete("files", "id=?", arrayOf(id)) }
+
+        fun deleteFile(id: String) {
+            writableDatabase.delete("files", "id=?", arrayOf(id))
+        }
+
         fun updateFileSize(id: String, size: Long) {
             val values = ContentValues().apply { put("size", size) }
             writableDatabase.update("files", values, "id=?", arrayOf(id))
@@ -578,6 +845,11 @@ class FileVaultManager(private val context: Context) {
 }
 
 data class VaultFile(
-    val id: String, val name: String, val size: Long, val mimeType: String,
-    val originalPath: String?, val file: File, val added: Long = 0L
+    val id: String,
+    val name: String,
+    val size: Long,
+    val mimeType: String,
+    val originalPath: String?,
+    val file: File,
+    val added: Long = 0L
 )

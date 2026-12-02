@@ -26,6 +26,7 @@ import android.os.CancellationSignal
 import android.os.PowerManager
 import android.os.SystemClock
 import android.os.UserHandle
+import android.util.Log
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -37,6 +38,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.android.axion.compose.expressive.rememberExpressiveBlurActive
@@ -47,27 +50,35 @@ import com.android.axion.sandbox.ui.ExpressivePasswordScreen
 import com.android.axion.sandbox.ui.ExpressivePatternScreen
 import com.android.axion.sandbox.ui.ExpressivePinScreen
 import com.android.axion.sandbox.ui.theme.SandboxTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 class AuthenticateActivity : ComponentActivity() {
 
     private lateinit var securityManager: SandboxSecurityManager
     private var packageName: String? = null
     private var appLabel: String? = null
-    private var userId: Int = 0
+    private var lockedUid: Int = -1
+    private var userId: Int = UserHandle.USER_SYSTEM
     private var isSystemUnlock: Boolean = false
 
     internal val authLifecycle = AuthLifecycleStateMachine()
     private var biometricCancellationSignal: CancellationSignal? = null
 
-    private var resultIntent: Intent? = null
     private var isAuthSuccess = false
+    private var isStopped = false
     private var failedTime: Long = 0
+
+    private val appLabelState = mutableStateOf("")
+    private val securityTypeState = mutableStateOf(SecurityType.NONE)
+    private val biometricTypeState = mutableStateOf(SandboxSecurityManager.BiometricType.NONE)
+    private val isPreferBiometricState = mutableStateOf(false)
+    private val authSessionKey = mutableStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         setupWindowForOverlay()
-
         enableEdgeToEdge()
 
         onBackPressedDispatcher.addCallback(
@@ -79,41 +90,9 @@ class AuthenticateActivity : ComponentActivity() {
             },
         )
 
-        resultIntent = Intent()
-
         securityManager = SandboxSecurityManager(this)
-
-        packageName = intent.getStringExtra(EXTRA_PACKAGE_NAME)
-            ?: intent.getStringExtra(EXTRA_LOCKED_PACKAGE)
-
-        appLabel = intent.getStringExtra(EXTRA_APP_LABEL) ?: packageName?.let { pkg ->
-            try {
-                val pm = applicationContext.packageManager
-                pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
-            } catch (e: Exception) {
-                pkg
-            }
-        } ?: getString(R.string.app_name)
-
-        userId = intent.getIntExtra(EXTRA_USER_ID, 0)
-            .takeIf { it != 0 } ?: intent.getIntExtra(EXTRA_LOCKED_UID, 0).let {
-            UserHandle.getUserId(it)
-        }
-
-        isSystemUnlock = ACTION_SYSTEM_UNLOCK == intent.action
-
-        if (!securityManager.isSetup()) {
-            unlockAndFinish()
+        if (!applyTargetIntent(intent)) {
             return
-        }
-
-        val biometricType = if (
-            securityManager.isBiometricEnabled() &&
-            securityManager.isBiometricAvailable()
-        ) {
-            securityManager.getBiometricType()
-        } else {
-            SandboxSecurityManager.BiometricType.NONE
         }
 
         setContent {
@@ -132,24 +111,93 @@ class AuthenticateActivity : ComponentActivity() {
                             ),
                         ),
                 ) {
-                    AuthenticateScreen(
-                        securityManager = securityManager,
-                        appLabel = appLabel ?: getString(R.string.app_name),
-                        onSuccess = { unlockAndFinish() },
-                        onCancel = { cancelAndFinish() },
-                        biometricType = biometricType,
-                        isPreferBiometric = securityManager.isPreferBiometric(),
-                        onBiometricClick = { showBiometricPrompt() },
-                    )
+                    key(authSessionKey.value) {
+                        AuthenticateScreen(
+                            securityManager = securityManager,
+                            securityType = securityTypeState.value,
+                            appLabel = appLabelState.value,
+                            onSuccess = { unlockAndFinish() },
+                            onCancel = { cancelAndFinish() },
+                            biometricType = biometricTypeState.value,
+                            isPreferBiometric = isPreferBiometricState.value,
+                            onBiometricClick = { showBiometricPrompt() },
+                        )
+                    }
                 }
             }
         }
     }
 
-    private fun showBiometricPrompt() {
-        if (isFinishing || !authLifecycle.beginBiometricPrompt()) return
+    private fun applyTargetIntent(targetIntent: Intent?): Boolean {
+        biometricCancellationSignal?.cancel()
+        biometricCancellationSignal = null
+        authLifecycle.resetForNewIntent()
+        isAuthSuccess = false
+        failedTime = 0L
 
-        val negativeButtonText = when (securityManager.getSecurityType()) {
+        val targetPkg = targetIntent?.getStringExtra(EXTRA_PACKAGE_NAME)
+            ?: targetIntent?.getStringExtra(EXTRA_LOCKED_PACKAGE)
+        val rawLockedUid = targetIntent?.getIntExtra(EXTRA_LOCKED_UID, -1) ?: -1
+        val resolvedUserId = when {
+            targetIntent?.hasExtra(EXTRA_USER_ID) == true -> {
+                targetIntent.getIntExtra(EXTRA_USER_ID, UserHandle.USER_SYSTEM)
+            }
+            rawLockedUid >= 0 -> UserHandle.getUserId(rawLockedUid)
+            else -> UserHandle.USER_SYSTEM
+        }
+        val resolvedLabel = targetIntent?.getStringExtra(EXTRA_APP_LABEL) ?: targetPkg?.let { pkg ->
+            try {
+                val pm = applicationContext.packageManager
+                pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to resolve label for $pkg", e)
+                pkg
+            }
+        } ?: getString(R.string.app_name)
+
+        packageName = targetPkg
+        lockedUid = rawLockedUid
+        userId = resolvedUserId
+        appLabel = resolvedLabel
+        isSystemUnlock = ACTION_SYSTEM_UNLOCK == targetIntent?.action
+
+        if (!securityManager.isSetup()) {
+            unlockAndFinish()
+            return false
+        }
+
+        val bioType = if (
+            securityManager.isBiometricEnabled() &&
+            securityManager.isBiometricAvailable()
+        ) {
+            securityManager.getBiometricType()
+        } else {
+            SandboxSecurityManager.BiometricType.NONE
+        }
+
+        appLabelState.value = resolvedLabel
+        securityTypeState.value = securityManager.getSecurityType()
+        biometricTypeState.value = bioType
+        isPreferBiometricState.value = securityManager.isPreferBiometric()
+        authSessionKey.value = authSessionKey.value + 1
+        return true
+    }
+
+    override fun onStart() {
+        super.onStart()
+        isStopped = false
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        applyTargetIntent(intent)
+    }
+
+    private fun showBiometricPrompt() {
+        if (isFinishing || isStopped || !authLifecycle.beginBiometricPrompt()) return
+
+        val negativeButtonText = when (securityTypeState.value) {
             SecurityType.PIN -> getString(R.string.biometric_use_pin)
             SecurityType.PASSWORD -> getString(R.string.biometric_use_password)
             SecurityType.PATTERN -> getString(R.string.biometric_use_pattern)
@@ -194,11 +242,13 @@ class AuthenticateActivity : ComponentActivity() {
                     super.onAuthenticationError(errorCode, errString)
                     biometricCancellationSignal = null
                     val stayOnCredentialScreen =
-                        errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
-                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_NEGATIVE_BUTTON ||
-                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED ||
-                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT ||
-                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT_PERMANENT
+                        !isStopped && (
+                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
+                                errorCode == BiometricPrompt.BIOMETRIC_ERROR_NEGATIVE_BUTTON ||
+                                errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED ||
+                                errorCode == BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT ||
+                                errorCode == BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT_PERMANENT
+                            )
                     if (authLifecycle.onBiometricError(stayOnCredentialScreen)) {
                         cancelAndFinish()
                     }
@@ -208,16 +258,9 @@ class AuthenticateActivity : ComponentActivity() {
     }
 
     private fun setupWindowForOverlay() {
+        setShowWhenLocked(false)
         window?.apply {
             setType(WindowManager.LayoutParams.TYPE_STATUS_BAR_SUB_PANEL)
-
-            addFlags(
-                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                    WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD or
-                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
-                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
-            )
-
             attributes = attributes?.apply {
                 privateFlags = privateFlags or
                     WindowManager.LayoutParams.SYSTEM_FLAG_SHOW_FOR_ALL_USERS
@@ -225,17 +268,28 @@ class AuthenticateActivity : ComponentActivity() {
         }
     }
 
+    private fun buildResultData(): Intent = Intent().apply {
+        putExtra(EXTRA_LOCKED_PACKAGE, packageName)
+        if (lockedUid >= 0) {
+            putExtra(EXTRA_LOCKED_UID, lockedUid)
+        }
+        putExtra(EXTRA_USER_ID, userId)
+    }
+
     private fun unlockAndFinish() {
         if (isFinishing || !authLifecycle.markFinished()) return
-        if (packageName != null) {
-            (getSystemService(Context.AX_SANDBOX_SERVICE) as? AxSandboxManager)
-                ?.unlockApp(packageName!!, userId)
+        biometricCancellationSignal?.cancel()
+        biometricCancellationSignal = null
+        val pkg = packageName
+        if (pkg != null) {
+            try {
+                (getSystemService(Context.AX_SANDBOX_SERVICE) as? AxSandboxManager)
+                    ?.unlockApp(pkg, userId)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to unlockApp $pkg", e)
+            }
         }
-        resultIntent?.apply {
-            putExtra(EXTRA_LOCKED_PACKAGE, packageName)
-            putExtra(EXTRA_LOCKED_UID, userId)
-        }
-        setResult(Activity.RESULT_OK, resultIntent)
+        setResult(Activity.RESULT_OK, buildResultData())
         isAuthSuccess = true
         finish()
     }
@@ -244,24 +298,36 @@ class AuthenticateActivity : ComponentActivity() {
         if (isFinishing || !authLifecycle.markFinished()) return
         biometricCancellationSignal?.cancel()
         biometricCancellationSignal = null
-        resultIntent?.apply {
-            putExtra(EXTRA_LOCKED_PACKAGE, packageName)
-            putExtra(EXTRA_LOCKED_UID, userId)
-        }
-        setResult(Activity.RESULT_CANCELED, resultIntent)
+        setResult(Activity.RESULT_CANCELED, buildResultData())
         failedTime = SystemClock.elapsedRealtime()
-        moveTaskToBack(true)
-        val homeIntent = Intent(Intent.ACTION_MAIN).apply {
-            addCategory(Intent.CATEGORY_HOME)
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        if (isSystemUnlock) {
+            moveTaskToBack(true)
+            val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_HOME)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            try {
+                startActivity(homeIntent)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to launch HOME after cancel", e)
+            }
         }
-        startActivity(homeIntent)
         finish()
     }
 
     override fun onPause() {
         super.onPause()
         if (authLifecycle.shouldCancelOnPause()) {
+            cancelAndFinish()
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        isStopped = true
+        if (!isChangingConfigurations && !isFinishing &&
+            authLifecycle.state != AuthLifecycleStateMachine.AuthState.FINISHED
+        ) {
             cancelAndFinish()
         }
     }
@@ -289,12 +355,16 @@ class AuthenticateActivity : ComponentActivity() {
 
         val timeSinceFailed = SystemClock.elapsedRealtime() - failedTime
 
-        if (hasFocus && !isInMultiWindowMode) {
+        if (hasFocus && isSystemUnlock && !isInMultiWindowMode) {
             if (timeSinceFailed in 1..280 && isScreenOn()) {
-                Intent(Intent.ACTION_MAIN).apply {
-                    addCategory(Intent.CATEGORY_HOME)
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                    startActivity(this)
+                try {
+                    Intent(Intent.ACTION_MAIN).apply {
+                        addCategory(Intent.CATEGORY_HOME)
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                        startActivity(this)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to launch HOME on focus bounce", e)
                 }
                 finish()
             }
@@ -307,6 +377,7 @@ class AuthenticateActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val TAG = "AxSandbox.Auth"
         const val EXTRA_PACKAGE_NAME = "package_name"
         const val EXTRA_APP_LABEL = "app_label"
         const val EXTRA_USER_ID = "user_id"
@@ -322,6 +393,7 @@ class AuthenticateActivity : ComponentActivity() {
 @Composable
 fun AuthenticateScreen(
     securityManager: SandboxSecurityManager,
+    securityType: SecurityType,
     appLabel: String,
     onSuccess: () -> Unit,
     onCancel: () -> Unit,
@@ -329,13 +401,12 @@ fun AuthenticateScreen(
     isPreferBiometric: Boolean = false,
     onBiometricClick: () -> Unit = {},
 ) {
-    LaunchedEffect(biometricType) {
+    LaunchedEffect(biometricType, isPreferBiometric) {
         if (biometricType != SandboxSecurityManager.BiometricType.NONE && isPreferBiometric) {
             onBiometricClick()
         }
     }
 
-    val securityType = securityManager.getSecurityType()
     val prompt = stringResource(R.string.auth_prompt, appLabel)
 
     when (securityType) {
@@ -344,7 +415,11 @@ fun AuthenticateScreen(
                 isSetup = false,
                 promptText = prompt,
                 onUnlock = onSuccess,
-                onPinEntered = { pin -> securityManager.verifyCredential(pin) },
+                onPinEntered = { pin ->
+                    withContext(Dispatchers.Default) {
+                        securityManager.verifyCredential(pin)
+                    }
+                },
                 onBack = onCancel,
                 biometricType = biometricType,
                 onBiometricClick = onBiometricClick,
@@ -357,7 +432,11 @@ fun AuthenticateScreen(
                 isSetup = false,
                 promptText = prompt,
                 onUnlock = onSuccess,
-                onPasswordEntered = { password -> securityManager.verifyCredential(password) },
+                onPasswordEntered = { password ->
+                    withContext(Dispatchers.Default) {
+                        securityManager.verifyCredential(password)
+                    }
+                },
                 onBack = onCancel,
                 biometricType = biometricType,
                 onBiometricClick = onBiometricClick,
@@ -372,7 +451,11 @@ fun AuthenticateScreen(
                 isSetup = false,
                 promptText = prompt,
                 onUnlock = onSuccess,
-                onPatternEntered = { pattern -> securityManager.verifyPattern(pattern) },
+                onPatternEntered = { pattern ->
+                    withContext(Dispatchers.Default) {
+                        securityManager.verifyPattern(pattern)
+                    }
+                },
                 onBack = onCancel,
                 biometricType = biometricType,
                 onBiometricClick = onBiometricClick,

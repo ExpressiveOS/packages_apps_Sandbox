@@ -18,10 +18,13 @@
 package com.android.axion.sandbox
 
 import android.app.Activity
+import android.content.ComponentCallbacks2
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.SystemClock
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -43,6 +46,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -59,10 +63,12 @@ import com.android.axion.compose.expressive.ExpressiveBlurSurface
 import com.android.axion.compose.expressive.ExpressiveWavyCircularProgress
 import com.android.axion.compose.preferences.ExpressiveShapes
 import com.android.axion.sandbox.io.BackupManager
+import com.android.axion.sandbox.io.FileVaultManager
 import com.android.axion.sandbox.io.VaultAccessController
 import com.android.axion.sandbox.security.PrivateSectionBehavior
 import com.android.axion.sandbox.security.SandboxSecurityManager
 import com.android.axion.sandbox.security.SecurityType
+import com.android.axion.sandbox.ui.AppIconCache
 import com.android.axion.sandbox.ui.ExpressivePasswordScreen
 import com.android.axion.sandbox.ui.ExpressivePatternScreen
 import com.android.axion.sandbox.ui.ExpressivePinScreen
@@ -72,17 +78,24 @@ import com.android.axion.sandbox.ui.SecurityQuestionSetupScreen
 import com.android.axion.sandbox.ui.SecuritySetupScreen
 import com.android.axion.sandbox.ui.SettingsScreen
 import com.android.axion.sandbox.ui.theme.SandboxTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var securityManager: SandboxSecurityManager
     private lateinit var backupManager: BackupManager
     private val backupOperationLabel = mutableStateOf<String?>(null)
+    private var biometricCancellationSignal: CancellationSignal? = null
+    private var backupAuthVerified: Boolean = false
 
     private val createBackupLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
+        val authorized = backupAuthVerified || !securityManager.isSetup()
+        backupAuthVerified = false
+        if (!authorized) return@registerForActivityResult
         uri?.let {
             lifecycleScope.launch {
                 backupOperationLabel.value = getString(R.string.settings_backup_applist)
@@ -100,6 +113,9 @@ class MainActivity : ComponentActivity() {
     private val restoreBackupLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
+        val authorized = backupAuthVerified || !securityManager.isSetup()
+        backupAuthVerified = false
+        if (!authorized) return@registerForActivityResult
         uri?.let {
             lifecycleScope.launch {
                 backupOperationLabel.value = getString(R.string.settings_restore_applist)
@@ -134,9 +150,11 @@ class MainActivity : ComponentActivity() {
                             showBiometricPrompt(onSuccess)
                         },
                         onBackupAppList = {
+                            backupAuthVerified = true
                             createBackupLauncher.launch("sandbox_config.json")
                         },
                         onRestoreAppList = {
+                            backupAuthVerified = true
                             restoreBackupLauncher.launch(arrayOf("application/json"))
                         },
                     )
@@ -173,10 +191,45 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            biometricCancellationSignal?.cancel()
+            biometricCancellationSignal = null
+        }
+    }
+
+    override fun onDestroy() {
+        biometricCancellationSignal?.cancel()
+        biometricCancellationSignal = null
+        if (!isChangingConfigurations) {
+            VaultAccessController.revokeSingleFileAccess()
+            VaultAccessController.lock(this)
+        }
+        super.onDestroy()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (
+            level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+        ) {
+            AppIconCache.evictAll()
+            FileVaultManager.trimThumbnailCache()
+        }
+    }
+
     private fun showBiometricPrompt(onSuccess: () -> Unit) {
+        biometricCancellationSignal?.cancel()
+        val signal = CancellationSignal()
+        biometricCancellationSignal = signal
+
         val prompt = BiometricPrompt.Builder(this)
             .setTitle(getString(R.string.biometric_title))
-            .setNegativeButton(getString(R.string.action_cancel), mainExecutor) { _, _ -> }
+            .setNegativeButton(getString(R.string.action_cancel), mainExecutor) { _, _ ->
+                biometricCancellationSignal = null
+            }
             .setAllowedAuthenticators(
                 BiometricManager.Authenticators.BIOMETRIC_STRONG or
                     BiometricManager.Authenticators.BIOMETRIC_WEAK,
@@ -184,17 +237,37 @@ class MainActivity : ComponentActivity() {
             .build()
 
         prompt.authenticate(
-            CancellationSignal(),
+            signal,
             mainExecutor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(
                     result: BiometricPrompt.AuthenticationResult?,
                 ) {
                     super.onAuthenticationSucceeded(result)
+                    biometricCancellationSignal = null
                     onSuccess()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                    super.onAuthenticationError(errorCode, errString)
+                    biometricCancellationSignal = null
+                    val userDismissed =
+                        errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
+                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_NEGATIVE_BUTTON ||
+                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED
+                    if (!userDismissed) {
+                        Log.w(TAG, "BiometricPrompt error=$errorCode msg=$errString")
+                        val message = errString?.takeIf { it.isNotBlank() }
+                            ?: getString(R.string.auth_biometric_error)
+                        Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
+                    }
                 }
             },
         )
+    }
+
+    private companion object {
+        private const val TAG = "AxSandbox.Main"
     }
 }
 
@@ -220,23 +293,25 @@ fun SandboxNavigation(
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     var currentScreen by rememberSaveable {
         mutableStateOf(
             if (securityManager.isSetup()) SandboxScreen.MAIN else SandboxScreen.SETUP_TYPE_SELECTOR,
         )
     }
+    var pendingUnlockDestination by rememberSaveable { mutableStateOf(SandboxScreen.MAIN) }
     var selectedSecurityType by rememberSaveable { mutableStateOf(SecurityType.PIN) }
     var pendingSecurityType by rememberSaveable { mutableStateOf<SecurityType?>(null) }
     var firstCredential by remember { mutableStateOf<Any?>(null) }
-    var isConfirmStep by rememberSaveable { mutableStateOf(false) }
+    var isConfirmStep by remember { mutableStateOf(false) }
     var isSearchExpanded by rememberSaveable { mutableStateOf(false) }
 
     var isPrivateUnlocked by rememberSaveable { mutableStateOf(false) }
     var isPrivateAreaExpanded by rememberSaveable { mutableStateOf(false) }
     var selectedTabIndex by rememberSaveable { mutableStateOf(0) }
     var isPickingFiles by rememberSaveable { mutableStateOf(false) }
-    var lastPauseTime by rememberSaveable { mutableStateOf(0L) }
+    var lastPauseElapsedMs by rememberSaveable { mutableStateOf(0L) }
 
     var currentLockedAppBehavior by remember { mutableStateOf(securityManager.getLockedAppBehavior()) }
     var currentLockedAppTimeout by remember { mutableStateOf(securityManager.getLockedAppTimeout()) }
@@ -249,6 +324,7 @@ fun SandboxNavigation(
     var forgotPasswordReturnScreen by rememberSaveable { mutableStateOf(SandboxScreen.UNLOCK_PRIVATE) }
 
     val currentPrivateBehaviorState = rememberUpdatedState(currentPrivateBehavior)
+    val currentPrivateTimeoutState = rememberUpdatedState(currentPrivateTimeout)
 
     LaunchedEffect(isPrivateUnlocked) {
         if (isPrivateUnlocked) {
@@ -260,36 +336,86 @@ fun SandboxNavigation(
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE && securityManager.isSetup() && !isPickingFiles) {
-                lastPauseTime = System.currentTimeMillis()
-            } else if (event == Lifecycle.Event.ON_RESUME && securityManager.isSetup()) {
-                val currentTime = System.currentTimeMillis()
-                val isGracePeriodExpired = (currentTime - lastPauseTime) > 30000
-
-                if (isGracePeriodExpired && isPrivateUnlocked) {
-                    val privateBehavior = currentPrivateBehaviorState.value
-                    if (privateBehavior == PrivateSectionBehavior.ON_LEAVE && !isPickingFiles) {
-                        isPrivateUnlocked = false
-                        isPrivateAreaExpanded = false
+            val changingConfig = (context as? Activity)?.isChangingConfigurations == true
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    if (!changingConfig) {
+                        lastPauseElapsedMs = SystemClock.elapsedRealtime()
+                        VaultAccessController.lock(context)
+                        if (
+                            securityManager.isSetup() &&
+                            !isPickingFiles &&
+                            currentPrivateBehaviorState.value == PrivateSectionBehavior.ON_LEAVE
+                        ) {
+                            isPrivateUnlocked = false
+                            isPrivateAreaExpanded = false
+                        }
                     }
                 }
 
-                isPickingFiles = false
-
-                if (
-                    currentPrivateBehaviorState.value == PrivateSectionBehavior.TIMEOUT &&
-                    securityManager.isTimeoutExpired()
-                ) {
-                    isPrivateUnlocked = false
-                    isPrivateAreaExpanded = false
-                } else if (isPrivateUnlocked) {
-                    securityManager.setLastUnlockTime()
+                Lifecycle.Event.ON_STOP -> {
+                    if (!changingConfig) {
+                        VaultAccessController.lock(context)
+                        if (
+                            securityManager.isSetup() &&
+                            !isPickingFiles &&
+                            currentPrivateBehaviorState.value == PrivateSectionBehavior.ON_LEAVE
+                        ) {
+                            isPrivateUnlocked = false
+                            isPrivateAreaExpanded = false
+                        }
+                    }
                 }
+
+                Lifecycle.Event.ON_RESUME -> {
+                    VaultAccessController.revokeSingleFileAccess()
+                    if (securityManager.isSetup()) {
+                        val wasPicking = isPickingFiles
+                        isPickingFiles = false
+                        val behavior = currentPrivateBehaviorState.value
+                        val elapsedMs = if (lastPauseElapsedMs > 0L) {
+                            (SystemClock.elapsedRealtime() - lastPauseElapsedMs).coerceAtLeast(0L)
+                        } else {
+                            0L
+                        }
+                        if (!wasPicking && isPrivateUnlocked) {
+                            when (behavior) {
+                                PrivateSectionBehavior.ON_LEAVE -> {
+                                    if (lastPauseElapsedMs > 0L) {
+                                        isPrivateUnlocked = false
+                                        isPrivateAreaExpanded = false
+                                    }
+                                }
+
+                                PrivateSectionBehavior.TIMEOUT -> {
+                                    val timeoutMs = currentPrivateTimeoutState.value.coerceAtLeast(0) * 1000L
+                                    if (elapsedMs >= timeoutMs || securityManager.isTimeoutExpired()) {
+                                        isPrivateUnlocked = false
+                                        isPrivateAreaExpanded = false
+                                    }
+                                }
+                            }
+                        }
+                        lastPauseElapsedMs = 0L
+
+                        if (isPrivateUnlocked) {
+                            VaultAccessController.unlock()
+                            securityManager.setLastUnlockTime()
+                        } else {
+                            VaultAccessController.lock(context)
+                        }
+                    }
+                }
+
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            VaultAccessController.lock(context)
+            val changingConfig = (context as? Activity)?.isChangingConfigurations == true
+            if (!changingConfig) {
+                VaultAccessController.lock(context)
+            }
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
@@ -299,7 +425,8 @@ fun SandboxNavigation(
             currentScreen == SandboxScreen.SETUP_CREDENTIAL ||
             currentScreen == SandboxScreen.CHANGE_SECURITY
         ) {
-            if (!isConfirmStep) {
+            if (!isConfirmStep || firstCredential == null) {
+                isConfirmStep = false
                 firstCredential = null
             }
         }
@@ -310,24 +437,33 @@ fun SandboxNavigation(
             val securityType = securityManager.getSecurityType()
 
             if (securityType == SecurityType.NONE || !securityManager.isSetup()) {
+                val dest = pendingUnlockDestination
+                pendingUnlockDestination = SandboxScreen.MAIN
                 isPrivateUnlocked = true
-                isPrivateAreaExpanded = true
-                currentScreen = SandboxScreen.MAIN
+                if (dest == SandboxScreen.MAIN) {
+                    isPrivateAreaExpanded = true
+                }
+                currentScreen = dest
                 return@SandboxNavigation
             }
 
             val onUnlockSuccess = {
+                isPrivateUnlocked = true
+                securityManager.setLastUnlockTime()
                 if (securityManager.isSetup() && !securityManager.hasSecurityQuestion()) {
                     currentScreen = SandboxScreen.SETUP_SECURITY_QUESTION
                 } else {
-                    isPrivateUnlocked = true
-                    isPrivateAreaExpanded = true
-                    securityManager.setLastUnlockTime()
-                    currentScreen = SandboxScreen.MAIN
+                    val dest = pendingUnlockDestination
+                    pendingUnlockDestination = SandboxScreen.MAIN
+                    if (dest == SandboxScreen.MAIN) {
+                        isPrivateAreaExpanded = true
+                    }
+                    currentScreen = dest
                 }
             }
 
             BackHandler {
+                pendingUnlockDestination = SandboxScreen.MAIN
                 currentScreen = SandboxScreen.MAIN
             }
 
@@ -355,12 +491,22 @@ fun SandboxNavigation(
                     ExpressivePinScreen(
                         isSetup = false,
                         onUnlock = onUnlockSuccess,
-                        onPinEntered = { pin -> securityManager.verifyCredential(pin) },
+                        onPinEntered = { pin ->
+                            withContext(Dispatchers.Default) {
+                                securityManager.verifyCredential(pin)
+                            }
+                        },
                         biometricType = activeBioType,
                         onBiometricClick = { onShowBiometricPrompt(onUnlockSuccess) },
-                        onBack = { currentScreen = SandboxScreen.MAIN },
+                        onBack = {
+                            pendingUnlockDestination = SandboxScreen.MAIN
+                            currentScreen = SandboxScreen.MAIN
+                        },
                         onForgotPassword = if (securityManager.hasSecurityQuestion()) {
-                            { currentScreen = SandboxScreen.FORGOT_PASSWORD }
+                            {
+                                forgotPasswordReturnScreen = SandboxScreen.UNLOCK_PRIVATE
+                                currentScreen = SandboxScreen.FORGOT_PASSWORD
+                            }
                         } else {
                             null
                         },
@@ -371,12 +517,22 @@ fun SandboxNavigation(
                     ExpressivePasswordScreen(
                         isSetup = false,
                         onUnlock = onUnlockSuccess,
-                        onPasswordEntered = { password -> securityManager.verifyCredential(password) },
+                        onPasswordEntered = { password ->
+                            withContext(Dispatchers.Default) {
+                                securityManager.verifyCredential(password)
+                            }
+                        },
                         biometricType = activeBioType,
                         onBiometricClick = { onShowBiometricPrompt(onUnlockSuccess) },
-                        onBack = { currentScreen = SandboxScreen.MAIN },
+                        onBack = {
+                            pendingUnlockDestination = SandboxScreen.MAIN
+                            currentScreen = SandboxScreen.MAIN
+                        },
                         onForgotPassword = if (securityManager.hasSecurityQuestion()) {
-                            { currentScreen = SandboxScreen.FORGOT_PASSWORD }
+                            {
+                                forgotPasswordReturnScreen = SandboxScreen.UNLOCK_PRIVATE
+                                currentScreen = SandboxScreen.FORGOT_PASSWORD
+                            }
                         } else {
                             null
                         },
@@ -390,12 +546,22 @@ fun SandboxNavigation(
                     ExpressivePatternScreen(
                         isSetup = false,
                         onUnlock = onUnlockSuccess,
-                        onPatternEntered = { pattern -> securityManager.verifyPattern(pattern) },
+                        onPatternEntered = { pattern ->
+                            withContext(Dispatchers.Default) {
+                                securityManager.verifyPattern(pattern)
+                            }
+                        },
                         biometricType = activeBioType,
                         onBiometricClick = { onShowBiometricPrompt(onUnlockSuccess) },
-                        onBack = { currentScreen = SandboxScreen.MAIN },
+                        onBack = {
+                            pendingUnlockDestination = SandboxScreen.MAIN
+                            currentScreen = SandboxScreen.MAIN
+                        },
                         onForgotPassword = if (securityManager.hasSecurityQuestion()) {
-                            { currentScreen = SandboxScreen.FORGOT_PASSWORD }
+                            {
+                                forgotPasswordReturnScreen = SandboxScreen.UNLOCK_PRIVATE
+                                currentScreen = SandboxScreen.FORGOT_PASSWORD
+                            }
                         } else {
                             null
                         },
@@ -403,9 +569,13 @@ fun SandboxNavigation(
                 }
 
                 SecurityType.NONE -> {
+                    val dest = pendingUnlockDestination
+                    pendingUnlockDestination = SandboxScreen.MAIN
                     isPrivateUnlocked = true
-                    isPrivateAreaExpanded = true
-                    currentScreen = SandboxScreen.MAIN
+                    if (dest == SandboxScreen.MAIN) {
+                        isPrivateAreaExpanded = true
+                    }
+                    currentScreen = dest
                 }
             }
         }
@@ -456,9 +626,22 @@ fun SandboxNavigation(
                             if (!isConfirmStep) {
                                 isConfirmStep = true
                             } else {
-                                securityManager.setPin(firstCredential as String)
-                                currentSecurityType = SecurityType.PIN
-                                currentScreen = SandboxScreen.SETUP_SECURITY_QUESTION
+                                val pin = firstCredential as? String
+                                if (pin == null) {
+                                    isConfirmStep = false
+                                    return@ExpressivePinScreen
+                                }
+                                scope.launch {
+                                    val saved = withContext(Dispatchers.Default) {
+                                        securityManager.setPin(pin)
+                                    }
+                                    if (saved) {
+                                        firstCredential = null
+                                        isConfirmStep = false
+                                        currentSecurityType = SecurityType.PIN
+                                        currentScreen = SandboxScreen.SETUP_SECURITY_QUESTION
+                                    }
+                                }
                             }
                         },
                         onPinEntered = { pin ->
@@ -481,9 +664,22 @@ fun SandboxNavigation(
                             if (!isConfirmStep) {
                                 isConfirmStep = true
                             } else {
-                                securityManager.setPassword(firstCredential as String)
-                                currentSecurityType = SecurityType.PASSWORD
-                                currentScreen = SandboxScreen.SETUP_SECURITY_QUESTION
+                                val password = firstCredential as? String
+                                if (password == null) {
+                                    isConfirmStep = false
+                                    return@ExpressivePasswordScreen
+                                }
+                                scope.launch {
+                                    val saved = withContext(Dispatchers.Default) {
+                                        securityManager.setPassword(password)
+                                    }
+                                    if (saved) {
+                                        firstCredential = null
+                                        isConfirmStep = false
+                                        currentSecurityType = SecurityType.PASSWORD
+                                        currentScreen = SandboxScreen.SETUP_SECURITY_QUESTION
+                                    }
+                                }
                             }
                         },
                         onPasswordEntered = { password ->
@@ -507,9 +703,22 @@ fun SandboxNavigation(
                                 isConfirmStep = true
                             } else {
                                 @Suppress("UNCHECKED_CAST")
-                                securityManager.setPattern(firstCredential as List<Int>)
-                                currentSecurityType = SecurityType.PATTERN
-                                currentScreen = SandboxScreen.SETUP_SECURITY_QUESTION
+                                val pattern = firstCredential as? List<Int>
+                                if (pattern == null) {
+                                    isConfirmStep = false
+                                    return@ExpressivePatternScreen
+                                }
+                                scope.launch {
+                                    val saved = withContext(Dispatchers.Default) {
+                                        securityManager.setPattern(pattern)
+                                    }
+                                    if (saved) {
+                                        firstCredential = null
+                                        isConfirmStep = false
+                                        currentSecurityType = SecurityType.PATTERN
+                                        currentScreen = SandboxScreen.SETUP_SECURITY_QUESTION
+                                    }
+                                }
                             }
                         },
                         onPatternEntered = { pattern ->
@@ -543,11 +752,19 @@ fun SandboxNavigation(
             }
 
             SandboxApp(
-                onSettingsClick = { currentScreen = SandboxScreen.SETTINGS },
+                onSettingsClick = {
+                    if (securityManager.isSetup() && !isPrivateUnlocked) {
+                        pendingUnlockDestination = SandboxScreen.SETTINGS
+                        currentScreen = SandboxScreen.UNLOCK_PRIVATE
+                    } else {
+                        currentScreen = SandboxScreen.SETTINGS
+                    }
+                },
                 isSearchExpanded = isSearchExpanded,
                 onSearchExpandedChange = { expanded -> isSearchExpanded = expanded },
                 isPrivateUnlocked = isPrivateUnlocked,
                 onUnlockRequest = {
+                    pendingUnlockDestination = SandboxScreen.MAIN
                     currentScreen = SandboxScreen.UNLOCK_PRIVATE
                 },
                 isPrivateAreaExpanded = isPrivateAreaExpanded,
@@ -566,6 +783,14 @@ fun SandboxNavigation(
         }
 
         SandboxScreen.SETTINGS -> {
+            if (securityManager.isSetup() && !isPrivateUnlocked) {
+                LaunchedEffect(Unit) {
+                    pendingUnlockDestination = SandboxScreen.SETTINGS
+                    currentScreen = SandboxScreen.UNLOCK_PRIVATE
+                }
+                return@SandboxNavigation
+            }
+
             BackHandler {
                 currentScreen = SandboxScreen.MAIN
             }
@@ -629,8 +854,18 @@ fun SandboxNavigation(
                     forgotPasswordReturnScreen = SandboxScreen.SETTINGS
                     currentScreen = SandboxScreen.FORGOT_PASSWORD
                 },
-                onBackupAppList = onBackupAppList,
-                onRestoreAppList = onRestoreAppList,
+                onBackupAppList = {
+                    if (!securityManager.isSetup() || isPrivateUnlocked) {
+                        isPickingFiles = true
+                        onBackupAppList()
+                    }
+                },
+                onRestoreAppList = {
+                    if (!securityManager.isSetup() || isPrivateUnlocked) {
+                        isPickingFiles = true
+                        onRestoreAppList()
+                    }
+                },
             )
         }
 
@@ -665,7 +900,11 @@ fun SandboxNavigation(
                         isSetup = false,
                         promptText = null,
                         onUnlock = onVerified,
-                        onPinEntered = { pin -> securityManager.verifyCredential(pin) },
+                        onPinEntered = { pin ->
+                            withContext(Dispatchers.Default) {
+                                securityManager.verifyCredential(pin)
+                            }
+                        },
                         biometricType = activeBioType,
                         onBiometricClick = { onShowBiometricPrompt(onVerified) },
                         onBack = {
@@ -680,7 +919,11 @@ fun SandboxNavigation(
                         isSetup = false,
                         promptText = null,
                         onUnlock = onVerified,
-                        onPasswordEntered = { password -> securityManager.verifyCredential(password) },
+                        onPasswordEntered = { password ->
+                            withContext(Dispatchers.Default) {
+                                securityManager.verifyCredential(password)
+                            }
+                        },
                         biometricType = activeBioType,
                         onBiometricClick = { onShowBiometricPrompt(onVerified) },
                         onBack = {
@@ -695,7 +938,11 @@ fun SandboxNavigation(
                         isSetup = false,
                         promptText = null,
                         onUnlock = onVerified,
-                        onPatternEntered = { pattern -> securityManager.verifyPattern(pattern) },
+                        onPatternEntered = { pattern ->
+                            withContext(Dispatchers.Default) {
+                                securityManager.verifyPattern(pattern)
+                            }
+                        },
                         biometricType = activeBioType,
                         onBiometricClick = { onShowBiometricPrompt(onVerified) },
                         onBack = {
@@ -716,6 +963,14 @@ fun SandboxNavigation(
         }
 
         SandboxScreen.CHANGE_SECURITY -> {
+            if (securityManager.isSetup() && !isPrivateUnlocked) {
+                LaunchedEffect(Unit) {
+                    pendingUnlockDestination = SandboxScreen.SETTINGS
+                    currentScreen = SandboxScreen.UNLOCK_PRIVATE
+                }
+                return@SandboxNavigation
+            }
+
             val handleBack = {
                 if (isConfirmStep) {
                     isConfirmStep = false
@@ -735,9 +990,22 @@ fun SandboxNavigation(
                             if (!isConfirmStep) {
                                 isConfirmStep = true
                             } else {
-                                securityManager.setPin(firstCredential as String)
-                                currentSecurityType = SecurityType.PIN
-                                currentScreen = SandboxScreen.SETTINGS
+                                val pin = firstCredential as? String
+                                if (pin == null) {
+                                    isConfirmStep = false
+                                    return@ExpressivePinScreen
+                                }
+                                scope.launch {
+                                    val saved = withContext(Dispatchers.Default) {
+                                        securityManager.setPin(pin)
+                                    }
+                                    if (saved) {
+                                        firstCredential = null
+                                        isConfirmStep = false
+                                        currentSecurityType = SecurityType.PIN
+                                        currentScreen = SandboxScreen.SETTINGS
+                                    }
+                                }
                             }
                         },
                         onPinEntered = { pin ->
@@ -760,9 +1028,22 @@ fun SandboxNavigation(
                             if (!isConfirmStep) {
                                 isConfirmStep = true
                             } else {
-                                securityManager.setPassword(firstCredential as String)
-                                currentSecurityType = SecurityType.PASSWORD
-                                currentScreen = SandboxScreen.SETTINGS
+                                val password = firstCredential as? String
+                                if (password == null) {
+                                    isConfirmStep = false
+                                    return@ExpressivePasswordScreen
+                                }
+                                scope.launch {
+                                    val saved = withContext(Dispatchers.Default) {
+                                        securityManager.setPassword(password)
+                                    }
+                                    if (saved) {
+                                        firstCredential = null
+                                        isConfirmStep = false
+                                        currentSecurityType = SecurityType.PASSWORD
+                                        currentScreen = SandboxScreen.SETTINGS
+                                    }
+                                }
                             }
                         },
                         onPasswordEntered = { password ->
@@ -786,9 +1067,22 @@ fun SandboxNavigation(
                                 isConfirmStep = true
                             } else {
                                 @Suppress("UNCHECKED_CAST")
-                                securityManager.setPattern(firstCredential as List<Int>)
-                                currentSecurityType = SecurityType.PATTERN
-                                currentScreen = SandboxScreen.SETTINGS
+                                val pattern = firstCredential as? List<Int>
+                                if (pattern == null) {
+                                    isConfirmStep = false
+                                    return@ExpressivePatternScreen
+                                }
+                                scope.launch {
+                                    val saved = withContext(Dispatchers.Default) {
+                                        securityManager.setPattern(pattern)
+                                    }
+                                    if (saved) {
+                                        firstCredential = null
+                                        isConfirmStep = false
+                                        currentSecurityType = SecurityType.PATTERN
+                                        currentScreen = SandboxScreen.SETTINGS
+                                    }
+                                }
                             }
                         },
                         onPatternEntered = { pattern ->
@@ -817,34 +1111,52 @@ fun SandboxNavigation(
         }
 
         SandboxScreen.SETUP_SECURITY_QUESTION -> {
+            val finishQuestionSetup = {
+                val dest = pendingUnlockDestination
+                pendingUnlockDestination = SandboxScreen.MAIN
+                isPrivateUnlocked = true
+                if (dest == SandboxScreen.MAIN) {
+                    isPrivateAreaExpanded = true
+                }
+                securityManager.setLastUnlockTime()
+                currentScreen = dest
+            }
             SecurityQuestionSetupScreen(
                 onComplete = { question, answer ->
-                    securityManager.setSecurityQuestion(question, answer)
-                    hasSecurityQuestion = true
-                    isPrivateUnlocked = true
-                    isPrivateAreaExpanded = true
-                    securityManager.setLastUnlockTime()
-                    currentScreen = SandboxScreen.MAIN
+                    scope.launch {
+                        withContext(Dispatchers.Default) {
+                            securityManager.setSecurityQuestion(question, answer)
+                        }
+                        hasSecurityQuestion = true
+                        finishQuestionSetup()
+                    }
                 },
-                onBack = {
-                    isPrivateUnlocked = true
-                    isPrivateAreaExpanded = true
-                    securityManager.setLastUnlockTime()
-                    currentScreen = SandboxScreen.MAIN
-                },
+                onBack = finishQuestionSetup,
             )
         }
 
         SandboxScreen.SETTINGS_RECOVERY -> {
+            if (securityManager.isSetup() && !isPrivateUnlocked) {
+                LaunchedEffect(Unit) {
+                    pendingUnlockDestination = SandboxScreen.SETTINGS
+                    currentScreen = SandboxScreen.UNLOCK_PRIVATE
+                }
+                return@SandboxNavigation
+            }
+
             BackHandler {
                 currentScreen = SandboxScreen.SETTINGS
             }
 
             SecurityQuestionSetupScreen(
                 onComplete = { question, answer ->
-                    securityManager.setSecurityQuestion(question, answer)
-                    hasSecurityQuestion = true
-                    currentScreen = SandboxScreen.SETTINGS
+                    scope.launch {
+                        withContext(Dispatchers.Default) {
+                            securityManager.setSecurityQuestion(question, answer)
+                        }
+                        hasSecurityQuestion = true
+                        currentScreen = SandboxScreen.SETTINGS
+                    }
                 },
                 onBack = {
                     currentScreen = SandboxScreen.SETTINGS
@@ -867,12 +1179,15 @@ fun SandboxNavigation(
             ForgotPasswordScreen(
                 securityQuestion = securityQuestion,
                 onAnswerSubmit = { answer ->
-                    securityManager.verifySecurityAnswer(answer)
+                    withContext(Dispatchers.Default) {
+                        securityManager.verifySecurityAnswer(answer)
+                    }
                 },
                 onSuccess = {
                     securityManager.clearCredentials()
                     currentSecurityType = SecurityType.NONE
                     currentBiometricEnabled = false
+                    currentPreferBiometric = false
                     hasSecurityQuestion = false
                     isPrivateUnlocked = true
                     isPrivateAreaExpanded = true

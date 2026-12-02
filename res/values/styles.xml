@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Sandbox" parent="@style/Theme.AppCompat.DayNight.NoActionBar">
+    <style name="Theme.Sandbox" parent="@style/Theme.Material3.DynamicColors.DayNight.NoActionBar">
+        <item name="android:windowBackground">@android:color/system_surface_light</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
 
-    <style name="Theme.Sandbox.AuthTranslucent" parent="@style/Theme.AppCompat.DayNight.NoActionBar">
+    <style name="Theme.Sandbox.AuthTranslucent" parent="@style/Theme.Material3.DynamicColors.DayNight.NoActionBar">
         <item name="android:windowIsTranslucent">true</item>
         <item name="android:windowBackground">@android:color/transparent</item>
         <item name="android:windowShowWallpaper">false</item>

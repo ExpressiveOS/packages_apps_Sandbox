@@ -19,7 +19,12 @@ package com.android.axion.sandbox.ui
 
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -41,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -53,17 +59,20 @@ import com.android.axion.compose.preferences.BasePreference
 import com.android.axion.compose.preferences.PreferenceGroup
 import com.android.axion.compose.scaffold.AxionScaffold
 import com.android.axion.sandbox.R
+import kotlinx.coroutines.launch
 
 @Composable
 fun ForgotPasswordScreen(
     securityQuestion: String,
-    onAnswerSubmit: (String) -> Boolean,
+    onAnswerSubmit: suspend (String) -> Boolean,
     onSuccess: () -> Unit,
     onBack: () -> Unit,
 ) {
     val haptics = rememberExpressiveHaptics()
+    val scope = rememberCoroutineScope()
     var answer by remember { mutableStateOf("") }
     var isError by remember { mutableStateOf(false) }
+    var isVerifying by remember { mutableStateOf(false) }
     var showConfirmDialog by remember { mutableStateOf(false) }
 
     AxionScaffold(
@@ -77,6 +86,7 @@ fun ForgotPasswordScreen(
                 .fillMaxSize()
                 .imePadding()
                 .verticalScroll(rememberScrollState())
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
                 .padding(paddingValues)
                 .padding(horizontal = 16.dp),
         ) {
@@ -128,15 +138,24 @@ fun ForgotPasswordScreen(
 
             ExpressiveMorphButton(
                 onClick = {
-                    if (onAnswerSubmit(answer)) {
-                        haptics.performConfirm()
-                        showConfirmDialog = true
-                    } else {
-                        haptics.performBoundaryBump()
-                        isError = true
+                    if (isVerifying) return@ExpressiveMorphButton
+                    val candidate = answer
+                    isVerifying = true
+                    scope.launch {
+                        try {
+                            if (onAnswerSubmit(candidate)) {
+                                haptics.performConfirm()
+                                showConfirmDialog = true
+                            } else {
+                                haptics.performBoundaryBump()
+                                isError = true
+                            }
+                        } finally {
+                            isVerifying = false
+                        }
                     }
                 },
-                enabled = answer.isNotBlank(),
+                enabled = answer.isNotBlank() && !isVerifying,
                 selected = true,
                 restingPreset = ExpressiveShapePreset.PILL,
                 pressedPreset = ExpressiveShapePreset.SQUIRCLE,
