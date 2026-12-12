@@ -240,6 +240,37 @@ data class AppInfo(
     val key: String get() = "${packageName}_$userId"
 }
 
+private val CORE_PROTECTED_PACKAGES = setOf(
+    "android",
+    "com.android.systemui",
+    "com.android.phone",
+    "com.android.launcher3",
+    "dev.launcher.expressive.l3",
+    "com.google.android.apps.nexuslauncher",
+    "com.android.providers.settings",
+    "com.android.providers.telephony",
+    "com.android.providers.media",
+    "com.android.providers.contacts",
+    "com.android.axion.sandbox",
+    "com.android.axion.applocker",
+    "com.android.applocker",
+)
+
+private val ISOLATION_PROTECTED_PACKAGES = CORE_PROTECTED_PACKAGES + setOf(
+    "com.android.settings",
+    "com.google.android.gms",
+    "com.google.android.gsf",
+    "com.android.vending",
+    "com.google.android.ims",
+    "com.google.android.apps.scone",
+)
+
+internal fun isCoreProtectedPackage(packageName: String, selfPackageName: String? = null): Boolean =
+    packageName == selfPackageName || CORE_PROTECTED_PACKAGES.contains(packageName)
+
+internal fun isIsolationProtectedPackage(packageName: String): Boolean =
+    ISOLATION_PROTECTED_PACKAGES.contains(packageName)
+
 private data class UserSandboxPackages(
     val locked: Set<String> = emptySet(),
     val hidden: Set<String> = emptySet(),
@@ -335,7 +366,10 @@ fun SandboxApp(
                 }.awaitAll().flatten()
             }
 
-            val (regularEntries, systemEntries) = appsState.value.partition { !it.isSystem }
+            val eligibleEntries = appsState.value.filterNot {
+                isCoreProtectedPackage(it.packageName, context.packageName)
+            }
+            val (regularEntries, systemEntries) = eligibleEntries.partition { !it.isSystem }
             val regularApps = processEntries(regularEntries)
             value = regularApps
 
@@ -1332,16 +1366,18 @@ fun AppDetailScreen(
                 }
             }
 
-            item {
-                val context = LocalContext.current
-                val sandboxManager = remember {
-                    context.getSystemService(AxSandboxManager::class.java)
+            if (!isIsolationProtectedPackage(app.packageName)) {
+                item {
+                    val context = LocalContext.current
+                    val sandboxManager = remember {
+                        context.getSystemService(AxSandboxManager::class.java)
+                    }
+                    SandboxOptionsDropdown(
+                        app = app,
+                        sandboxManager = sandboxManager,
+                        onSandboxToggle = onSandboxToggle,
+                    )
                 }
-                SandboxOptionsDropdown(
-                    app = app,
-                    sandboxManager = sandboxManager,
-                    onSandboxToggle = onSandboxToggle,
-                )
             }
 
             item {
