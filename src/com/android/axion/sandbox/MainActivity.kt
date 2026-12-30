@@ -19,6 +19,8 @@ package com.android.axion.sandbox
 
 import android.app.Activity
 import android.content.ComponentCallbacks2
+import android.content.ComponentName
+import android.content.pm.PackageManager
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Bundle
@@ -322,6 +324,15 @@ fun SandboxNavigation(
     var currentBiometricEnabled by remember { mutableStateOf(securityManager.isBiometricEnabled()) }
     var currentPreferBiometric by remember { mutableStateOf(securityManager.isPreferBiometric()) }
     var hasSecurityQuestion by remember { mutableStateOf(securityManager.hasSecurityQuestion()) }
+    var isLauncherIconHidden by remember {
+        val alias = ComponentName(context, "com.android.axion.sandbox.LauncherAlias")
+        val state = try {
+            context.packageManager.getComponentEnabledSetting(alias)
+        } catch (_: Exception) {
+            PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
+        }
+        mutableStateOf(state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED)
+    }
     var forgotPasswordReturnScreen by rememberSaveable { mutableStateOf(SandboxScreen.UNLOCK_PRIVATE) }
 
     val currentPrivateBehaviorState = rememberUpdatedState(currentPrivateBehavior)
@@ -805,6 +816,7 @@ fun SandboxNavigation(
                 isBiometricAvailable = securityManager.isBiometricAvailable(),
                 isBiometricEnabled = currentBiometricEnabled,
                 isPreferBiometric = currentPreferBiometric,
+                isLauncherIconHidden = isLauncherIconHidden,
                 onBackClick = { currentScreen = SandboxScreen.MAIN },
                 onChangeSecurityType = { type ->
                     if (securityManager.isSetup()) {
@@ -846,6 +858,24 @@ fun SandboxNavigation(
                 onChangePreferBiometric = { preferred ->
                     securityManager.setPreferBiometric(preferred)
                     currentPreferBiometric = preferred
+                },
+                onChangeLauncherIconHidden = { hidden ->
+                    val alias = ComponentName(context, "com.android.axion.sandbox.LauncherAlias")
+                    val newState = if (hidden) {
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+                    } else {
+                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                    }
+                    try {
+                        context.packageManager.setComponentEnabledSetting(
+                            alias,
+                            newState,
+                            PackageManager.DONT_KILL_APP,
+                        )
+                        isLauncherIconHidden = hidden
+                    } catch (e: Exception) {
+                        Log.e("MainActivity", "Failed updating Sandbox launcher visibility", e)
+                    }
                 },
                 hasSecurityQuestion = hasSecurityQuestion,
                 onSetupRecovery = {

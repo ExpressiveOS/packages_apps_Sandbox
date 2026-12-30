@@ -58,6 +58,8 @@
 
     <!-- Sandbox sub-settings -->
     <string name="sandbox_options_title">Sandbox Options</string>
+    <string name="detach_play_store_title">Detach from Play Store</string>
+    <string name="detach_play_store_description">Hide this app from Google Play Store so it won\u0027t receive automatic updates</string>
     <string name="restrict_internet_title">Restrict Internet</string>
     <string name="restrict_internet_description">Strip network access from this app</string>
     <string name="restrict_storage_title">Restrict Storage</string>
@@ -229,6 +231,9 @@
     <string name="settings_private_timeout_summary">Collapse after %ds of leaving the app</string>
 
     <string name="settings_timeout_title">Lock Timeout</string>
+    <string name="settings_visibility_title">App visibility</string>
+    <string name="settings_hide_launcher_icon">Hide Sandbox icon</string>
+    <string name="settings_hide_launcher_icon_summary">Remove Sandbox from the app drawer. You can still open it from Settings &gt; Apps &gt; Sandbox.</string>
     <string name="settings_about_title">About</string>
     <string name="settings_version">Version</string>
     <string name="settings_version_value">2.0.0</string>

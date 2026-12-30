@@ -131,10 +131,17 @@ class BackupManager(private val context: Context) {
                         Log.w(TAG, "Failed reading sandbox state for $packageName (u$userId)", e)
                         false
                     }
+                    val isDetached = try {
+                        sandboxManager.isPackageDetached(packageName, userId)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed reading detach state for $packageName (u$userId)", e)
+                        false
+                    }
 
                     appObj.put("isLocked", isLocked)
                     appObj.put("isHidden", isHidden)
                     appObj.put("isSandboxed", isSandboxed)
+                    appObj.put("isDetached", isDetached)
 
                     if (isSandboxed) {
                         val gids = sandboxManager.getRestrictedGids(packageName, userId)
@@ -217,6 +224,7 @@ class BackupManager(private val context: Context) {
                     val isLocked = appObj.optBoolean("isLocked", false)
                     val isHidden = appObj.optBoolean("isHidden", false)
                     val isSandboxed = appObj.optBoolean("isSandboxed", false)
+                    val isDetached = appObj.optBoolean("isDetached", false)
 
                     if (isLocked) {
                         sandboxManager.addLockedApp(packageName, userId)
@@ -225,6 +233,7 @@ class BackupManager(private val context: Context) {
                     }
 
                     sandboxManager.setPackageHidden(packageName, isHidden, userId)
+                    sandboxManager.setPackageDetached(packageName, isDetached, userId)
 
                     if (isSandboxed) {
                         sandboxManager.addSandboxedPackage(packageName, userId)

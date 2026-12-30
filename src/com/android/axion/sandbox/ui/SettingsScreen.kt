@@ -48,6 +48,7 @@ import androidx.compose.material.icons.outlined.Pin
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.SettingsBackupRestore
 import androidx.compose.material.icons.outlined.Timer
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
@@ -81,6 +82,7 @@ fun SettingsScreen(
     isBiometricEnabled: Boolean,
     isPreferBiometric: Boolean,
     hasSecurityQuestion: Boolean,
+    isLauncherIconHidden: Boolean,
     onBackClick: () -> Unit,
     onChangeSecurityType: (SecurityType) -> Unit,
     onChangeLockedAppBehavior: (LockedAppBehavior) -> Unit,
@@ -89,6 +91,7 @@ fun SettingsScreen(
     onChangePrivateTimeout: (Int) -> Unit,
     onChangeBiometricEnabled: (Boolean) -> Unit,
     onChangePreferBiometric: (Boolean) -> Unit,
+    onChangeLauncherIconHidden: (Boolean) -> Unit,
     onSetupRecovery: () -> Unit,
     onForgotPassword: () -> Unit,
     onBackupAppList: () -> Unit,
@@ -174,6 +177,14 @@ fun SettingsScreen(
 
             item {
                 Spacer(modifier = Modifier.height(8.dp))
+                AppVisibilitySection(
+                    isLauncherIconHidden = isLauncherIconHidden,
+                    onChangeLauncherIconHidden = onChangeLauncherIconHidden,
+                )
+            }
+
+            item {
+                Spacer(modifier = Modifier.height(8.dp))
                 BackupRestoreSection(
                     onBackup = onBackupAppList,
                     onRestore = onRestoreAppList,
@@ -184,6 +195,24 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(8.dp))
                 AboutSection()
             }
+        }
+    }
+}
+
+@Composable
+private fun AppVisibilitySection(
+    isLauncherIconHidden: Boolean,
+    onChangeLauncherIconHidden: (Boolean) -> Unit,
+) {
+    PreferenceGroup(title = stringResource(R.string.settings_visibility_title)) {
+        item {
+            SwitchPreference(
+                title = stringResource(R.string.settings_hide_launcher_icon),
+                summary = stringResource(R.string.settings_hide_launcher_icon_summary),
+                checked = isLauncherIconHidden,
+                onCheckedChange = onChangeLauncherIconHidden,
+                icon = Icons.Outlined.VisibilityOff,
+            )
         }
     }
 }
