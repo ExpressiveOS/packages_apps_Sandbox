@@ -233,6 +233,7 @@ data class AppInfo(
     val isHidden: Boolean,
     val isLauncherHidden: Boolean,
     val isSandboxed: Boolean,
+    val isDetached: Boolean = false,
     val isSystem: Boolean = false,
     val userId: Int = 0,
     val isClone: Boolean = false,
@@ -276,6 +277,7 @@ private data class UserSandboxPackages(
     val hidden: Set<String> = emptySet(),
     val launcherHidden: Set<String> = emptySet(),
     val sandboxed: Set<String> = emptySet(),
+    val detached: Set<String> = emptySet(),
 )
 
 private fun AxSandboxManager?.getUserPackages(userId: Int): UserSandboxPackages {
@@ -285,7 +287,8 @@ private fun AxSandboxManager?.getUserPackages(userId: Int): UserSandboxPackages 
         val hidden = getHiddenPackages(userId)?.toSet() ?: emptySet()
         val launcherHidden = getHiddenFromLauncherPackages(userId)?.toSet() ?: emptySet()
         val sandboxed = getSandboxedPackages(userId)?.toSet() ?: emptySet()
-        UserSandboxPackages(locked, hidden, launcherHidden, sandboxed)
+        val detached = getDetachedPackages(userId)?.toSet() ?: emptySet()
+        UserSandboxPackages(locked, hidden, launcherHidden, sandboxed, detached)
     } catch (_: Exception) {
         UserSandboxPackages()
     }
@@ -357,6 +360,7 @@ fun SandboxApp(
                                 isHidden = userPkgs.hidden.contains(entry.packageName),
                                 isLauncherHidden = userPkgs.launcherHidden.contains(entry.packageName),
                                 isSandboxed = userPkgs.sandboxed.contains(entry.packageName),
+                                isDetached = userPkgs.detached.contains(entry.packageName),
                                 isSystem = entry.isSystem,
                                 userId = entry.userId,
                                 isClone = entry.isClone,
@@ -533,6 +537,14 @@ fun SandboxApp(
                 scope.launch {
                     toggleAppSandboxed(context, app.packageName, app.userId, !app.isSandboxed)
                     selectedApp = app.copy(isSandboxed = !app.isSandboxed)
+                    reloadApps()
+                }
+            },
+            onDetachToggle = { app ->
+                scope.launch {
+                    val nextDetached = !app.isDetached
+                    toggleAppDetached(context, app.packageName, app.userId, nextDetached)
+                    selectedApp = app.copy(isDetached = nextDetached)
                     reloadApps()
                 }
             },
@@ -973,9 +985,10 @@ private fun SandboxOptionsDropdown(
     app: AppInfo,
     sandboxManager: AxSandboxManager?,
     onSandboxToggle: (AppInfo) -> Unit,
+    onDetachToggle: (AppInfo) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val expanded = remember(app.packageName, app.userId) { app.isSandboxed }
+    val expanded = remember(app.packageName, app.userId) { app.isSandboxed || app.isDetached }
 
     var restrictInternet by remember(app.packageName, app.userId) { mutableStateOf(false) }
     var restrictStorage by remember(app.packageName, app.userId) { mutableStateOf(false) }
@@ -1019,6 +1032,14 @@ private fun SandboxOptionsDropdown(
                 summary = stringResource(R.string.isolate_app_description),
                 checked = app.isSandboxed,
                 onCheckedChange = { onSandboxToggle(app) },
+            )
+        }
+        item {
+            SwitchPreference(
+                title = stringResource(R.string.detach_play_store_title),
+                summary = stringResource(R.string.detach_play_store_description),
+                checked = app.isDetached,
+                onCheckedChange = { onDetachToggle(app) },
             )
         }
         item {
@@ -1287,6 +1308,7 @@ fun AppDetailScreen(
     onHideToggle: (AppInfo) -> Unit,
     onLauncherHideToggle: (AppInfo) -> Unit,
     onSandboxToggle: (AppInfo) -> Unit,
+    onDetachToggle: (AppInfo) -> Unit,
     onLaunch: (AppInfo) -> Unit,
     isSecuritySetup: Boolean = false,
 ) {
@@ -1376,6 +1398,7 @@ fun AppDetailScreen(
                         app = app,
                         sandboxManager = sandboxManager,
                         onSandboxToggle = onSandboxToggle,
+                        onDetachToggle = onDetachToggle,
                     )
                 }
             }
@@ -1470,6 +1493,14 @@ fun AppsTab(
         }
     }
 
+    val onDetachToggle: (AppInfo) -> Unit = { app ->
+        scope.launch {
+            val nextDetached = !app.isDetached
+            toggleAppDetached(context, app.packageName, app.userId, nextDetached)
+            quickActionApp = app.copy(isDetached = nextDetached)
+        }
+    }
+
     val onSheetDismiss = {
         showBottomSheet = false
         quickActionApp = null
@@ -1492,6 +1523,7 @@ fun AppsTab(
                 onHideToggle = onHideToggle,
                 onLauncherHideToggle = onLauncherHideToggle,
                 onSandboxToggle = onSandboxToggle,
+                onDetachToggle = onDetachToggle,
                 onLaunch = { app -> launchApp(context, app.packageName, app.userId) },
                 onOpenDetail = { app ->
                     onSheetDismiss()
@@ -2086,6 +2118,7 @@ private fun AppQuickActionsSheet(
     onHideToggle: (AppInfo) -> Unit,
     onLauncherHideToggle: (AppInfo) -> Unit,
     onSandboxToggle: (AppInfo) -> Unit,
+    onDetachToggle: (AppInfo) -> Unit,
     onLaunch: (AppInfo) -> Unit,
     onOpenDetail: (AppInfo) -> Unit,
 ) {
@@ -2182,6 +2215,7 @@ private fun AppQuickActionsSheet(
                 app = app,
                 sandboxManager = sandboxManager,
                 onSandboxToggle = onSandboxToggle,
+                onDetachToggle = onDetachToggle,
             )
         }
 
@@ -2651,6 +2685,22 @@ private suspend fun toggleAppSandboxed(
         }
     } catch (e: Exception) {
         Log.e(TAG, "Error toggling app sandboxed for $packageName", e)
+    }
+}
+
+private suspend fun toggleAppDetached(
+    context: Context,
+    packageName: String,
+    userId: Int,
+    detached: Boolean,
+) = withContext(Dispatchers.IO) {
+    try {
+        val sandboxManager =
+            context.getSystemService(Context.AX_SANDBOX_SERVICE) as? AxSandboxManager
+                ?: return@withContext
+        sandboxManager.setPackageDetached(packageName, detached, userId)
+    } catch (e: Exception) {
+        Log.e(TAG, "Error toggling app detached for $packageName", e)
     }
 }
 
